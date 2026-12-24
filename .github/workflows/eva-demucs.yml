@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: eva-demucs-final
+  cancel-in-progress: true
+
 jobs:
   integration:
     runs-on: ubuntu-24.04
@@ -30,36 +34,58 @@ jobs:
         run: |
           python3 <<'PY'
           from pathlib import Path
+          import re
 
           APP = Path("app/src/main/java/com/music/bitchord")
           UI = Path("sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player")
 
+          def clean(value):
+              return "\n".join(
+                  line.rstrip()
+                  for line in value.split("\n")
+              )
+
           def replace(path, old, new):
               text = path.read_text(encoding="utf-8")
-              count = text.count(old)
-              if count != 1:
-                  raise RuntimeError(
-                      f"{path}: expected one matching anchor, found {count}: {old[:100]}"
+              pattern = re.escape(old)
+
+              if old not in text and "\n" in old:
+                  pattern = r"\s+".join(
+                      re.escape(part)
+                      for part in re.split(r"\s+", old)
                   )
-              path.write_text(
-                  text.replace(old, new, 1),
-                  encoding="utf-8"
+
+              matches = list(re.finditer(pattern, text))
+
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      f"{path}: expected one anchor, found {len(matches)}: {old[:100]}"
+                  )
+
+              match = matches[0]
+
+              updated = (
+                  text[:match.start()]
+                  + clean(new)
+                  + text[match.end():]
               )
+
+              path.write_text(updated, encoding="utf-8")
               print("UPDATED:", path)
 
           def section(path, start, end, replacement):
               text = path.read_text(encoding="utf-8")
               a = text.index(start)
               b = text.index(end, a + len(start))
+
               path.write_text(
-                  text[:a] + replacement + text[b:],
+                  text[:a] + clean(replacement) + text[b:],
                   encoding="utf-8"
               )
+
               print("UPDATED:", path)
 
-          # ==========================================
-          # SIX STEM MIX SETTINGS
-          # ==========================================
+          # SIX STEM MIX
 
           mix = UI / "KaraokeMix.kt"
 
@@ -99,9 +125,7 @@ jobs:
           }
           ''', encoding="utf-8")
 
-          # ==========================================
-          # PERSIST SIX STEM CONTROLS
-          # ==========================================
+          # PERSIST STEM SETTINGS
 
           settings = APP / "data/settings/AppSettings.kt"
 
@@ -127,9 +151,7 @@ jobs:
                       com.music.bitchord.ui.player.KaraokeStem.Piano -> "eva_piano_level" """
           )
 
-          # ==========================================
-          # SIX STEM PLAYER UI
-          # ==========================================
+          # SIX STEM USER INTERFACE
 
           control = UI / "KaraokeControl.kt"
 
@@ -212,9 +234,7 @@ jobs:
                   !on -> null"""
           )
 
-          # ==========================================
-          # BACKGROUND PREPARATION
-          # ==========================================
+          # AUTOMATIC BACKGROUND PREPARATION
 
           prep = APP / "playback/demucs/DemucsPreparation.kt"
 
@@ -228,9 +248,7 @@ jobs:
           replace(
               prep,
               "val result = prepare(uri)",
-              """if (
-                              states.value[uri] is State.Ready
-                          ) continue
+              """if (states.value[uri] is State.Ready) continue
 
                           val prepared = prepare(uri)
 
@@ -287,9 +305,7 @@ jobs:
               private fun cacheBytes(): Long {"""
           )
 
-          # ==========================================
-          # DIRECT DEMUCS AUDIO PROCESSOR
-          # ==========================================
+          # DIRECT DEMUCS PROCESSOR
 
           processor = APP / "playback/KaraokeProcessor.kt"
 
@@ -368,9 +384,7 @@ jobs:
                   demucsMixer?.reset()"""
           )
 
-          # ==========================================
-          # PLAYBACK SERVICE INTEGRATION
-          # ==========================================
+          # PLAYBACK SERVICE
 
           service = APP / "playback/PlaybackService.kt"
 
@@ -476,7 +490,9 @@ jobs:
                   val state = uri?.let { demucsPreparation.states.value[it] }
 
                   if (!on) {
+
                       karaokeSilentTicks = 0
+
                       AppSettings.karaokeStatus.value =
                           if (
                               uri != null &&
@@ -529,6 +545,15 @@ jobs:
               "        // Karaoke on and off,",
               "        // Signing in or out adds or removes Like",
               """        scope.launch {
+                      combine(
+                          AppSettings.karaokeEnabled,
+                          AppSettings.karaokeMix
+                      ) { _, _ -> Unit }.collectLatest {
+                          syncKaraoke()
+                      }
+                  }
+
+                  scope.launch {
                       while (isActive) {
                           syncKaraoke()
                           publishKaraoke()
@@ -546,9 +571,7 @@ jobs:
                   demucsPreparation.close()"""
           )
 
-          # ==========================================
-          # PROTECT OUTPUT FROM CLIPPING
-          # ==========================================
+          # MIXER OUTPUT LIMITER
 
           chain = APP / "playback/audio/DspChain.kt"
 
@@ -565,13 +588,11 @@ jobs:
           )
 
           print("EVA PLAYBACK INTEGRATION GENERATED")
-
           PY
 
           git diff --check
 
           mkdir -p output
-
           git diff > output/EVA-Integration.patch
 
       - name: Install native build tools
@@ -639,6 +660,18 @@ jobs:
           echo "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411  $MODEL" \
             | sha256sum -c -
 
+      - name: Configure app services
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+          ADDON_AUTH_SERVER: ${{ secrets.ADDON_AUTH_SERVER }}
+        run: |
+          printf 'LASTFM_API_KEY=%s\n' "$LASTFM_API_KEY" > local.properties
+          printf 'LASTFM_SECRET=%s\n' "$LASTFM_SECRET" >> local.properties
+          printf 'LISTEN_TOGETHER_SERVER=%s\n' "$LISTEN_TOGETHER_SERVER" >> local.properties
+          printf 'ADDON_AUTH_SERVER=%s\n' "$ADDON_AUTH_SERVER" >> local.properties
+
       - name: Write debug keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
@@ -670,13 +703,14 @@ jobs:
           import hashlib
 
           with zipfile.ZipFile(sys.argv[1]) as apk:
+
               names = set(apk.namelist())
 
               engine = "lib/arm64-v8a/libsdengine_jni.so"
               model = "assets/demucs/5c90dfd2.safetensors"
 
-              assert engine in names
-              assert model in names
+              assert engine in names, "Native engine missing"
+              assert model in names, "Model missing"
 
               checksum = hashlib.sha256(
                   apk.read(model)
@@ -684,7 +718,7 @@ jobs:
 
               assert checksum == (
                   "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411"
-              )
+              ), "Invalid model checksum"
 
               print("NATIVE ENGINE PACKAGED")
               print("SIX STEM MODEL VERIFIED")
