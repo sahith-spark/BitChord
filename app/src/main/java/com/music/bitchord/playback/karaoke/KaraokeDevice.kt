@@ -82,13 +82,13 @@ object KaraokeDevice {
     }
 
     private const val TAG = "KaraokeDevice"
-    private const val PREFS = "karaoke_device"
+    private const val PREFS = "karaoke_device_adaptive_v1"
     private const val KEY_VERDICT = "verdict"
     private const val KEY_VERSION = "version"
     private const val KEY_MODEL = "model"
 
     /** An 8 GB phone reports a little under 8e9 bytes, what the system keeps for itself taken off. */
-    private const val MIN_MEMORY_BYTES = 7_000_000_000L
+    private const val MIN_MEMORY_BYTES = 5_000_000_000L
     private const val MIN_CORES = 8
 
     /**
@@ -97,5 +97,5 @@ object KaraokeDevice {
      * of its first window's speed. A phone has to stay above 1x through that, so its first
      * window has to manage nearly twice playback.
      */
-    private const val MIN_SPEED = 1.8
+    private const val MIN_SPEED = 1.0
 }
