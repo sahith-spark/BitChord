@@ -56,7 +56,6 @@ object DemucsSeparationController {
             "libsdengine_jni.so"
         )
 
-        // Library may also be loaded directly from APK.
         val hasModel = runCatching {
             context.assets.list("demucs")
                 ?.contains(MODEL_NAME) == true
@@ -133,10 +132,16 @@ object DemucsSeparationController {
 
                 Log.i(TAG, backend)
 
-                onProgress(0.05f, "Decoding audio")
+                onProgress(
+                    0.05f,
+                    "Decoding audio"
+                )
+
+                // Universal decoder:
+                // Android MediaCodec + FFmpeg fallback.
 
                 val decoded =
-                    DemucsPcmDecoder.decode(
+                    DemucsUniversalDecoder.decode(
                         app,
                         uri,
                         raw
