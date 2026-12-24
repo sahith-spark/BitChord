@@ -1,36 +1,31 @@
-name: BitChord Fast Karaoke V4
-
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+          p = base/'ui/screens/SettingsSheet.kt'
+          section(p,'            val karaokeTitle = stringResource(R.string.karaoke_setting)','            // The weights Automix and Karaoke run live outside the APK', '''            val karaokeTitle = stringResource(R.string.karaoke_setting)
+                      row(karaokeTitle, "karaoke", "sing", "vocals", "fast") {
+                          val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
+                          val setKaraoke = { on: Boolean ->
+                              if (on) KaraokeAlert.asking = true else AppSettings.setKaraokeFeature(false)
+                          }
+                          SettingsRow(
+                              icon = SfIcons.MusicMicrophone,
+                              title = karaokeTitle,
+                              badge = "FAST",
+                              subtitle = "Real-time stereo vocal reduction. No model download. Center instruments may also be reduced.",
+                              trailing = { IosSwitch(checked = karaokeFeature, onCheckedChange = setKaraoke) },
+                              onClick = { setKaraoke(!karaokeFeature) },
+                          )
+                      }
+          ''')
+          edit(base/'ui/screens/KaraokeAlert.kt','description = stringResource(R.string.karaoke_enable_warning),','description = "Fast vocal reduction runs on stereo PCM without an AI model. Center instruments may also be reduced. Automix stops while Karaoke is on.",')
+          # Only offer the control the Fast mode actually implements. This build is Android-focused.
+          edit(ui,'for (stem in KaraokeStem.entries) {','for (stem in listOf(KaraokeStem.Vocals)) {')
+          print('Fast Karaoke source patched successfully')
+          PY
+      - name: Build Android debug APK
+        run: ./gradlew :app:assembleDevDebug -Pbitchord.bundleWear=false --stacktrace
+      - name: Upload ARM64 APK
+        uses: actions/upload-artifact@v4
         with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Configure project
-        run: |
-          echo "sdk.dir=/usr/local/lib/android/sdk" > local.properties
-          chmod +x gradlew
-      - name: Apply Fast Karaoke V4
-        run: |
-          python3 - <<'PY'
-          FAST_SOURCE = 'package com.music.bitchord.playback.karaoke\n\nimport kotlin.math.PI\nimport kotlin.math.cos\n\n/** Stereo-linked spectral centre attenuation. Not a source-separation model. */\nclass FastVocalCut(private val sampleRate: Int) {\n    var level = 1f\n    private var applied = 1f\n    private var filled = 0\n    private val left = FloatArray(FFT)\n    private val right = FloatArray(FFT)\n    private val midRe = FloatArray(FFT)\n    private val midIm = FloatArray(FFT)\n    private val sideRe = FloatArray(FFT)\n    private val sideIm = FloatArray(FFT)\n    private val sum = FloatArray(FFT)\n    private val ready = FloatArray(HOP)\n    private val dryL = FloatArray(HOP)\n    private val dryR = FloatArray(HOP)\n    private val band = FloatArray(FFT / 2 + 1) { k ->\n        val hz = k.toFloat() * sampleRate / FFT\n        ((hz - 120f) / 140f).coerceIn(0f, 1f) *\n            ((9000f - hz) / 2500f).coerceIn(0f, 1f)\n    }\n    fun reset() {\n        filled = 0\n        a
-          from pathlib import Path
-          import re
-          base = Path('app/src/main/java/com/music/bitchord')
-          shared = Path('shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/karaoke')
-          ui = Path('sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/KaraokeControl.kt')
-          def edit(path, old, new):
-              s = path.read_text()
-              if s.count(old) != 1: raise SystemExit(f'Expected exactly one match in {path}: {old[:100]}')
-              path.write_text(s.replace(old, new, 1))
-          def section(path, start, end, new):
+          name: BitChord-Fast-Karaoke-V4
+          path: app/build/outputs/apk/dev/debug/*arm64-v8a*.apk
+          if-no-files-found: error
+
