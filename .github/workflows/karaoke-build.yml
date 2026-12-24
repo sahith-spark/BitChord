@@ -19,24 +19,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      - name: Check Android SDK 37
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure project
         run: |
-          if [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
-            sdkmanager "platforms;android-37"
-          fi
-
-      - name: Prepare Gradle
-        run: chmod +x gradlew
+          echo "sdk.dir=/usr/local/lib/android/sdk" > local.properties
+          chmod +x gradlew
 
       - name: Build optimized Karaoke APK
         run: |
           ./gradlew :app:assembleDevBenchmark \
             -Pbitchord.bundleWear=false \
-            --no-daemon --stacktrace
+            --stacktrace
 
-      - name: Upload Karaoke APK
+      - name: Upload ARM64 APK
         uses: actions/upload-artifact@v4
         with:
           name: BitChord-Karaoke-ARM64
