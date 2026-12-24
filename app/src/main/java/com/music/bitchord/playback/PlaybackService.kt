@@ -876,6 +876,7 @@ class PlaybackService : MediaLibraryService() {
         val spare = if (active === karaokeA) karaokeB else karaokeA
         spare.enabled = false
         spare.setSources(null, null)
+        active.fastMode = true
         active.enabled = on
         if (!on) {
             active.setSources(null, null)
@@ -889,9 +890,9 @@ class PlaybackService : MediaLibraryService() {
         active.levels = AppSettings.karaokeMix.value.stemLevels()
         // Nothing for the next track: Karaoke goes off when it starts (see karaokeSongId),
         // and its stems are the expensive part of the whole feature.
-        val (current, upcoming) = karaokeMasks.follow(item?.karaokeItem(exoPlayer.duration), null)
-        karaokeTrack = current
-        active.setSources(current, upcoming)
+        // Fast DSP operates on decoded stereo PCM; no model, cache or inference.
+        karaokeTrack = null
+        active.setSources(null, null)
     }
 
     /**
@@ -926,7 +927,7 @@ class PlaybackService : MediaLibraryService() {
         AppSettings.karaokeStatus.value = when {
             track?.failed == true -> KaraokeStatus.Failed
             karaokeSilentTicks > 2 -> KaraokeStatus.NotOnThisOutput
-            track?.ready == true && !karaokeMasks.awaitingModel -> KaraokeStatus.Singing
+            activeKaraoke().running -> KaraokeStatus.Singing
             else -> KaraokeStatus.Preparing
         }
     }

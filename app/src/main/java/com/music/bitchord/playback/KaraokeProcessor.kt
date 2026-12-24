@@ -2,6 +2,7 @@ package com.music.bitchord.playback
 
 import androidx.media3.common.C
 import com.music.bitchord.playback.audio.AudioBlock
+import com.music.bitchord.playback.karaoke.FastVocalCut
 import com.music.bitchord.playback.karaoke.StemCut
 import com.music.bitchord.playback.karaoke.StemSeparator
 
@@ -31,6 +32,8 @@ fun interface KaraokeMaskSource {
  */
 class KaraokeProcessor {
     @Volatile var enabled = false
+    @Volatile var fastMode = false
+    private var fastCut: FastVocalCut? = null
 
     /** The sliders, in [StemSeparator]'s stem order: 1 as recorded, 0 as much out as the stems find. */
     @Volatile var levels: FloatArray = FloatArray(StemSeparator.STEMS) { 1f }
@@ -55,7 +58,11 @@ class KaraokeProcessor {
 
     /** How far behind the input the output runs; 0 while not cutting. */
     val latencyUs: Long
-        get() = if (cut != null && sampleRate > 0) StemCut.LATENCY * 1_000_000L / sampleRate else 0L
+        get() = if (sampleRate <= 0) 0L else when {
+            fastCut != null -> FastVocalCut.LATENCY * 1_000_000L / sampleRate
+            cut != null -> StemCut.LATENCY * 1_000_000L / sampleRate
+            else -> 0L
+        }
 
     /** The playing track's masks and the next one's. Called on every track change. */
     fun setSources(current: KaraokeMaskSource?, upcoming: KaraokeMaskSource?) {
@@ -68,16 +75,26 @@ class KaraokeProcessor {
         this.sampleRate = sampleRate
         channels = channelCount
         cut = null
+        fastCut = null
     }
 
     fun process(block: AudioBlock) {
         val frames = block.frameCount
         if (!enabled || channels != 2 || sampleRate <= 0 || frames == 0) {
             cut = null
+            fastCut = null
             running = false
             return
         }
         running = true
+        if (fastMode) {
+            cut = null
+            val dsp = fastCut ?: FastVocalCut(sampleRate).also { fastCut = it }
+            dsp.level = levels[StemSeparator.VOCALS]
+            dsp.process(block.samples, frames)
+            return
+        }
+        fastCut = null
         val active = cut ?: StemCut().also {
             cut = it
             fed = 0
@@ -104,12 +121,14 @@ class KaraokeProcessor {
     /** A seek or a skip: the audio starts again, and the service's current track is the one playing. */
     fun flush() {
         cut?.reset()
+        fastCut?.reset()
         fed = 0
         pastBoundary = false
     }
 
     fun reset() {
         cut = null
+        fastCut = null
         running = false
         sampleRate = 0
         channels = 0

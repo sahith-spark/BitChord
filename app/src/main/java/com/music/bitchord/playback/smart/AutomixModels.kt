@@ -77,10 +77,7 @@ object AutomixModels {
     private val EVERY = AUTOMIX + KARAOKE
 
     /** The models this phone has a use for: Karaoke's only once it is on in Settings, and only where it may run. */
-    private fun wanted(): List<Model> =
-        if (com.music.bitchord.data.settings.AppSettings.karaokeFeature.value &&
-            com.music.bitchord.playback.karaoke.KaraokeDevice.mayRun
-        ) EVERY else AUTOMIX
+    private fun wanted(): List<Model> = AUTOMIX
 
     /** The wanted models together, for the settings line that says what is being fetched. */
     val totalBytes: Long get() = wanted().sumOf { it.bytes }

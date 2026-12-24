@@ -223,7 +223,7 @@ private fun StemColumn(stems: Boolean, note: String?, onTouch: () -> Unit) {
             )
         }
         if (stems) {
-            for (stem in KaraokeStem.entries) {
+            for (stem in listOf(KaraokeStem.Vocals)) {
                 StemRow(stem, saved[stem]) {
                     onTouch()
                     settings.setKaraokeLevel(stem, it)

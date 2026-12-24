@@ -26,7 +26,7 @@ fun KaraokeAlertHost(hazeState: HazeState) {
     ConfirmationAlert(
         hazeState = hazeState,
         title = stringResource(R.string.karaoke_enable_title),
-        description = stringResource(R.string.karaoke_enable_warning),
+        description = "EVA harmonic-adaptive vocal reduction runs on stereo PCM without an AI model. Center instruments may also be reduced. Automix stops while Karaoke is on.",
         confirmLabel = stringResource(R.string.karaoke_enable),
         onConfirm = {
             KaraokeAlert.asking = false

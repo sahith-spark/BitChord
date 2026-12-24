@@ -59,8 +59,8 @@ internal object KaraokeFft {
             length = length shl 1
         }
         if (inverse) for (i in 0 until SIZE) {
-            re[i] /= SIZE
-            im[i] /= SIZE
+            re[i] = re[i] / SIZE.toFloat()
+            im[i] = im[i] / SIZE.toFloat()
         }
     }
 }
