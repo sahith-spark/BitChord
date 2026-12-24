@@ -3,16 +3,39 @@ name: EVA Demucs Native
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   native-engine:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager --version
+          sdkmanager "ndk;27.2.12479018"
+          test -f "$ANDROID_HOME/ndk/27.2.12479018/build/cmake/android.toolchain.cmake"
+          echo "ANDROID NDK READY"
+
       - name: Install build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake
-          sdkmanager "ndk;27.2.12479018"
+          cmake --version
+          ninja --version
 
       - name: Get Demucs engine
         run: |
@@ -20,6 +43,8 @@ jobs:
             https://github.com/jPaauwe/demucs-android.git \
             demucs
           git -C demucs rev-parse HEAD
+          test -f demucs/CMakeLists.txt
+          test -f demucs/third_party/eigen/Eigen/Dense
 
       - name: Configure ARM64 engine
         run: |
@@ -27,6 +52,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
             -DSDENGINE_JNI=ON \
             -DSDENGINE_TOOLS=OFF \
@@ -35,7 +61,8 @@ jobs:
       - name: Compile native engine
         run: |
           cmake --build build \
-            --target sdengine_jni --parallel 2
+            --target sdengine_jni \
+            --parallel 2
 
       - name: Verify native library
         run: |
@@ -43,3 +70,10 @@ jobs:
           file build/libsdengine_jni.so
           ls -lh build/libsdengine_jni.so
           echo "EVA DEMUCS NATIVE BUILD PASSED"
+
+      - name: Upload native engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: eva-demucs-arm64
+          path: build/libsdengine_jni.so
+          if-no-files-found: error
