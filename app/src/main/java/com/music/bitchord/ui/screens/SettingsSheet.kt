@@ -895,19 +895,45 @@ fun SettingsScreen(
             // it on says so first; turning it off needs no warning.
             val karaokeTitle = stringResource(R.string.karaoke_setting)
             row(karaokeTitle, "karaoke", "sing", "stems", "vocals", "beta") {
+                val device = com.music.bitchord.playback.karaoke.KaraokeDevice
                 val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
-                val karaokeUnsupported by com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported
-                    .collectAsStateWithLifecycle()
+                val karaokeUnsupported by device.unsupported.collectAsStateWithLifecycle()
+                val verdict by device.verdict.collectAsStateWithLifecycle()
+                val manager = context.getSystemService(android.app.ActivityManager::class.java)
+                val memory = android.app.ActivityManager.MemoryInfo()
+                manager?.getMemoryInfo(memory)
+                val totalMb = memory.totalMem / 1_000_000L
+                val availableMb = memory.availMem / 1_000_000L
+                val cores = Runtime.getRuntime().availableProcessors()
+                val has64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+                val reason = when {
+                    manager == null -> "ActivityManager unavailable"
+                    manager.isLowRamDevice -> "Blocked: low-RAM device"
+                    memory.totalMem < 5_000_000_000L -> "Blocked: total RAM below 5000 MB"
+                    cores < 8 -> "Blocked: fewer than 8 available cores"
+                    !has64Bit -> "Blocked: no 64-bit ABI"
+                    !device.mayRun -> "Blocked: device check did not pass"
+                    verdict == com.music.bitchord.playback.karaoke.KaraokeDevice.Verdict.TooSlow ->
+                        "Blocked: AI speed test below 1.0x"
+                    karaokeUnsupported -> "Blocked: unsupported state"
+                    verdict == com.music.bitchord.playback.karaoke.KaraokeDevice.Verdict.Unknown ->
+                        "Hardware passed; speed not tested yet"
+                    else -> "Hardware and speed checks passed"
+                }
                 val setKaraoke = { on: Boolean ->
                     if (on) KaraokeAlert.asking = true else AppSettings.setKaraokeFeature(false)
                 }
                 SettingsRow(
                     icon = SfIcons.MusicMicrophone,
                     title = karaokeTitle,
-                    badge = stringResource(R.string.beta),
-                    subtitle = stringResource(
-                        if (karaokeUnsupported) R.string.karaoke_setting_unsupported else R.string.karaoke_setting_subtitle,
-                    ),
+                    badge = "DIAG",
+                    subtitleContent = {
+                        Text(
+                            text = "$reason\nTotal RAM: $totalMb MB\nAvailable RAM: $availableMb MB\nCPU cores: $cores\nLow RAM: ${manager?.isLowRamDevice}\n64-bit: $has64Bit\nVerdict: $verdict",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
                     trailing = { IosSwitch(checked = karaokeFeature, onCheckedChange = setKaraoke) },
                     onClick = { setKaraoke(!karaokeFeature) },
                 )
