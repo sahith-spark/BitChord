@@ -1,3 +1,191 @@
+name: BitChord Fast Karaoke Verified
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Configure project
+        run: |
+          echo "sdk.dir=/usr/local/lib/android/sdk" > local.properties
+          chmod +x gradlew
+      - name: Apply Fast Karaoke V4
+        run: |
+          python3 - <<'PY'
+          FAST_SOURCE = '''
+          package com.music.bitchord.playback.karaoke
+          
+          import kotlin.math.PI
+          import kotlin.math.cos
+          
+          /** Stereo-linked spectral centre attenuation. Not a source-separation model. */
+          class FastVocalCut(private val sampleRate: Int) {
+              var level = 1f
+              private var applied = 1f
+              private var filled = 0
+              private val left = FloatArray(FFT)
+              private val right = FloatArray(FFT)
+              private val midRe = FloatArray(FFT)
+              private val midIm = FloatArray(FFT)
+              private val sideRe = FloatArray(FFT)
+              private val sideIm = FloatArray(FFT)
+              private val sum = FloatArray(FFT)
+              private val ready = FloatArray(HOP)
+              private val dryL = FloatArray(HOP)
+              private val dryR = FloatArray(HOP)
+              private val band = FloatArray(FFT / 2 + 1) { k ->
+                  val hz = k.toFloat() * sampleRate / FFT
+                  ((hz - 120f) / 140f).coerceIn(0f, 1f) *
+                      ((9000f - hz) / 2500f).coerceIn(0f, 1f)
+              }
+              fun reset() {
+                  filled = 0
+                  applied = level
+                  for (a in arrayOf(left, right, midRe, midIm, sideRe, sideIm, sum, ready, dryL, dryR)) a.fill(0f)
+              }
+              fun process(samples: FloatArray, frames: Int) {
+                  for (i in 0 until frames) {
+                      val p = i * 2
+                      left[FFT - HOP + filled] = samples[p]
+                      right[FFT - HOP + filled] = samples[p + 1]
+                      samples[p] = dryL[filled] - ready[filled]
+                      samples[p + 1] = dryR[filled] - ready[filled]
+                      if (++filled == HOP) {
+                          filled = 0
+                          render()
+                      }
+                  }
+              }
+              private fun render() {
+                  val target = level.coerceIn(0f, 1f)
+                  applied += (target - applied) * 0.5f
+                  if (kotlin.math.abs(target - applied) < 0.001f) applied = target
+                  if (applied < 1f) {
+                      for (i in 0 until FFT) {
+                          midRe[i] = (left[i] + right[i]) * 0.5f * WINDOW[i]
+                          sideRe[i] = (left[i] - right[i]) * 0.5f * WINDOW[i]
+                          midIm[i] = 0f
+                          sideIm[i] = 0f
+                      }
+                      KaraokeFft.transform(midRe, midIm, false)
+                      KaraokeFft.transform(sideRe, sideIm, false)
+                      for (k in 0..FFT / 2) {
+                          val m = midRe[k] * midRe[k] + midIm[k] * midIm[k]
+                          val s = sideRe[k] * sideRe[k] + sideIm[k] * sideIm[k]
+                          // Near-equal stereo energy is not a reliable centre source.
+                          val confidence = ((m / (m + s + 1e-12f) - 0.55f) / 0.40f).coerceIn(0f, 1f)
+                          val amount = (1f - applied) * band[k] * confidence * 0.96f
+                          midRe[k] *= amount
+                          midIm[k] *= amount
+                      }
+                      for (k in 1 until FFT / 2) {
+                          midRe[FFT - k] = midRe[k]
+                          midIm[FFT - k] = -midIm[k]
+                      }
+                      KaraokeFft.transform(midRe, midIm, true)
+                      for (i in 0 until FFT) sum[i] += midRe[i] * WINDOW[i] / 1.5f
+                  }
+                  left.copyInto(dryL, 0, 0, HOP)
+                  right.copyInto(dryR, 0, 0, HOP)
+                  sum.copyInto(ready, 0, 0, HOP)
+                  sum.copyInto(sum, 0, HOP, FFT)
+                  sum.fill(0f, FFT - HOP, FFT)
+                  left.copyInto(left, 0, HOP, FFT)
+                  right.copyInto(right, 0, HOP, FFT)
+              }
+              companion object {
+                  const val FFT = 4096
+                  const val HOP = 1024
+                  const val LATENCY = FFT
+                  private val WINDOW = FloatArray(FFT) { (0.5 - 0.5 * cos(2 * PI * it / FFT)).toFloat() }
+              }
+          }
+          '''
+          from pathlib import Path
+          import re
+          base = Path('app/src/main/java/com/music/bitchord')
+          shared = Path('shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/karaoke')
+          ui = Path('sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/KaraokeControl.kt')
+          def edit(path, old, new):
+              s = path.read_text()
+              if s.count(old) != 1: raise SystemExit(f'Expected exactly one match in {path}: {old[:100]}')
+              path.write_text(s.replace(old, new, 1))
+          def section(path, start, end, new):
+              s = path.read_text()
+              a = s.index(start); b = s.index(end, a)
+              path.write_text(s[:a]+new+s[b:])
+          # DSP is supplied by the workflow in FAST_SOURCE.
+          (shared/'FastVocalCut.kt').write_text(FAST_SOURCE)
+          fft = shared/'KaraokeFft.kt'
+          edit(fft, 're[i] /= SIZE', 're[i] = re[i] / SIZE.toFloat()')
+          edit(fft, 'im[i] /= SIZE', 'im[i] = im[i] / SIZE.toFloat()')
+          p = base/'playback/KaraokeProcessor.kt'
+          edit(p,'import com.music.bitchord.playback.karaoke.StemCut','import com.music.bitchord.playback.karaoke.FastVocalCut\nimport com.music.bitchord.playback.karaoke.StemCut')
+          edit(p,'    @Volatile var enabled = false','    @Volatile var enabled = false\n    @Volatile var fastMode = false\n    private var fastCut: FastVocalCut? = null')
+          edit(p,'get() = if (cut != null && sampleRate > 0) StemCut.LATENCY * 1_000_000L / sampleRate else 0L','get() = if (sampleRate <= 0) 0L else when {\n            fastCut != null -> FastVocalCut.LATENCY * 1_000_000L / sampleRate\n            cut != null -> StemCut.LATENCY * 1_000_000L / sampleRate\n            else -> 0L\n        }')
+          edit(p,'channels = channelCount\n        cut = null','channels = channelCount\n        cut = null\n        fastCut = null')
+          edit(p,'            cut = null\n            running = false','            cut = null\n            fastCut = null\n            running = false')
+          edit(p,'        running = true\n        val active = cut','''        running = true
+                  if (fastMode) {
+                      cut = null
+                      val dsp = fastCut ?: FastVocalCut(sampleRate).also { fastCut = it }
+                      dsp.level = levels[StemSeparator.VOCALS]
+                      dsp.process(block.samples, frames)
+                      return
+                  }
+                  fastCut = null
+                  val active = cut''')
+          edit(p,'        cut?.reset()\n        fed = 0','        cut?.reset()\n        fastCut?.reset()\n        fed = 0')
+          edit(p,'    fun reset() {\n        cut = null','    fun reset() {\n        cut = null\n        fastCut = null')
+          p = base/'playback/PlaybackService.kt'
+          edit(p,'        active.enabled = on','        active.fastMode = true\n        active.enabled = on')
+          edit(p,'''        val (current, upcoming) = karaokeMasks.follow(item?.karaokeItem(exoPlayer.duration), null)
+                  karaokeTrack = current
+                  active.setSources(current, upcoming)''','''        // Fast DSP operates on decoded stereo PCM; no model, cache or inference.
+                  karaokeTrack = null
+                  active.setSources(null, null)''')
+          edit(p,'            track?.ready == true && !karaokeMasks.awaitingModel -> KaraokeStatus.Singing','            activeKaraoke().running -> KaraokeStatus.Singing')
+          # The original AI worker is not invoked; keep its APIs for compilation and tests.
+          p = base/'playback/karaoke/KaraokeDevice.kt'
+          p.write_text('''package com.music.bitchord.playback.karaoke
+          
+          import android.content.Context
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.asStateFlow
+          
+          /** Fast DSP requires no AI hardware benchmark. Output compatibility is checked by the processor. */
+          object KaraokeDevice {
+              enum class Verdict { Unknown, Capable, TooSlow }
+              private val _verdict = MutableStateFlow(Verdict.Unknown)
+              val verdict: StateFlow<Verdict> = _verdict.asStateFlow()
+              private val _unsupported = MutableStateFlow(false)
+              val unsupported: StateFlow<Boolean> = _unsupported.asStateFlow()
+              @Volatile var mayRun = false
+                  private set
+              fun install(context: Context) {
+                  mayRun = true
+                  _verdict.value = Verdict.Unknown
+                  _unsupported.value = false
+              }
+              // Retained for the unused original SCNet worker; Fast DSP never calls this.
+              fun record(audioSeconds: Double, millis: Long): Verdict =
+                  if (audioSeconds * 1000.0 / millis.coerceAtLeast(1) >= 1.0) Verdict.Capable else Verdict.TooSlow
+          }
+          ''')
+          p = base/'playback/smart/AutomixModels.kt'
+          section(p,'    private fun wanted(): List<Model> =','    /** The wanted models together', '    private fun wanted(): List<Model> = AUTOMIX\n\n')
           p = base/'ui/screens/SettingsSheet.kt'
           section(p,'            val karaokeTitle = stringResource(R.string.karaoke_setting)','            // The weights Automix and Karaoke run live outside the APK', '''            val karaokeTitle = stringResource(R.string.karaoke_setting)
                       row(karaokeTitle, "karaoke", "sing", "vocals", "fast") {
@@ -28,4 +216,3 @@
           name: BitChord-Fast-Karaoke-V4
           path: app/build/outputs/apk/dev/debug/*arm64-v8a*.apk
           if-no-files-found: error
-
