@@ -1,0 +1,378 @@
+name: EVA Demucs Browser WASM Preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Install build tools
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y cmake ninja-build ffmpeg espeak-ng
+          mkdir -p "$RUNNER_TEMP/wasm-lab" "$GITHUB_WORKSPACE/output"
+
+      - name: Fetch the same pinned engine and toolchain
+        shell: bash
+        run: |
+          git clone https://github.com/jPaauwe/demucs-android.git "$RUNNER_TEMP/demucs"
+          git -C "$RUNNER_TEMP/demucs" checkout f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2
+          git -C "$RUNNER_TEMP/demucs" submodule update --init --recursive
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install 3.1.74
+          ./emsdk activate 3.1.74
+
+      - name: Generate browser compatibility layer and preview
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/wasm-lab"
+          cat > port.py <<'EVA_END_port_py'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          p = root / 'src/engine.cpp'
+          s = p.read_text()
+          def one(a,b):
+              global s
+              assert s.count(a) == 1, a[:120]
+              s = s.replace(a,b,1)
+          a=s.index('class MappedFloats\n'); b=s.index('// ─── 16-bit stereo WAV writer',a)
+          s=s[:a]+'''class MappedFloats {
+          public:
+              explicit MappedFloats(const std::string& path) {
+                  std::FILE* f=std::fopen(path.c_str(),"rb");
+                  if(!f) return;
+                  if(std::fseek(f,0,SEEK_END)!=0){std::fclose(f);return;}
+                  long n=std::ftell(f);
+                  if(n<=0 || n%sizeof(float)!=0 || std::fseek(f,0,SEEK_SET)!=0){std::fclose(f);return;}
+                  values.resize(static_cast<size_t>(n)/sizeof(float));
+                  if(std::fread(values.data(),sizeof(float),values.size(),f)!=values.size()) values.clear();
+                  std::fclose(f);
+              }
+              bool ok() const {return !values.empty();}
+              const float* data() const {return values.data();}
+              size_t count() const {return values.size();}
+          private:
+              std::vector<float> values;
+          };
+          
+          '''+s[b:]
+          # The original single-segment worker is run inline instead of a native thread.
+          a=s.index('    std::vector<std::thread> pool;'); b=s.index('    bool complete;',a)
+          s=s[:a]+'''    worker();
+          
+          '''+s[b:]
+          one('                    cv.wait(lk, [&] { return k < lowestPending + inFlightLimit || cancelled(); });','                    if (k >= lowestPending + inFlightLimit || cancelled()) return;')
+          one('                demucscpp::ProgressCallback cb = [](float, const std::string &) {\n                    if (cancelled())\n                        throw Cancelled();\n                };','''                demucscpp::ProgressCallback cb = [&](float f, const std::string &stage) {
+                              if (cancelled() || !progress((k + std::clamp(f,0.0f,1.0f))/numSegs, stage.c_str()))
+                                  throw Cancelled();
+                          };''')
+          s=s.replace("    std::condition_variable cv;\n", "").replace("cv.notify_all();", "(void)0;")
+          p.write_text(s)
+          (root/'src/compute/pool.cpp').write_text('''#include "pool.hpp"
+          namespace sdpool {
+          void set_threads(int) {}
+          int threads() { return 1; }
+          void parallel_for(int n,const std::function<void(int)>& fn){for(int i=0;i<n;++i)fn(i);}
+          }
+          ''')
+          (root/'src/compute/gpu.cpp').write_text('''#include "gpu.hpp"
+          namespace sdgpu {
+          void set_enabled(bool) {}
+          bool enabled(){return false;}
+          bool available(){return false;}
+          std::string info(){return "Browser CPU (WASM SIMD)";}
+          void clear_weights(){}
+          struct Batch::Impl {};
+          Batch::Batch(Impl* p):impl_(p){}
+          Batch::~Batch(){delete impl_;}
+          std::unique_ptr<Batch> Batch::begin(){return nullptr;}
+          std::unique_ptr<Batch> Batch::try_begin(){return nullptr;}
+          Buf Batch::input(const float*,size_t){return {};}
+          Buf Batch::weights(const float*,size_t){return {};}
+          Buf Batch::scratch(size_t){return {};}
+          void Batch::gemm(bool,bool,uint32_t,uint32_t,uint32_t,float,Buf,size_t,uint32_t,Buf,size_t,uint32_t,float,Buf,size_t,uint32_t){}
+          void Batch::softmax_cols(Buf,size_t,uint32_t,uint32_t,uint32_t){}
+          void Batch::output(Buf,size_t,float*,size_t){}
+          bool Batch::run(){return false;}
+          }
+          ''')
+          (root/'browser_entry.cpp').write_text('''#include "engine.hpp"
+          #include <emscripten.h>
+          #include <cstdio>
+          #include <exception>
+          #include <string>
+          
+          EM_JS(void, report_progress, (float fraction,const char* stage), {
+              postMessage({type:"progress", fraction:fraction, stage:UTF8ToString(stage)});
+          });
+          EM_JS(void, report_error, (const char* message), {
+              postMessage({type:"engineError", message:UTF8ToString(message)});
+          });
+          extern "C" EMSCRIPTEN_KEEPALIVE int run_preview(){
+              try {
+                  auto progress=[](float f,const char* stage){ report_progress(f,stage);return true;};
+                  report_progress(0,"Loading model");
+                  auto err=sdengine::load_model("/model.safetensors");
+                  if(!err.empty()){report_error(err.c_str());return 1;}
+                  report_progress(0,"Preparing audio");
+                  err=sdengine::prepare_input("/raw.f32",44100,2,"/prepared.f32",progress);
+                  if(!err.empty()){report_error(err.c_str());return 2;}
+                  sdengine::SeparateOptions options;
+                  options.threads=1; options.computeThreads=1; options.gpu=false;
+                  auto result=sdengine::separate("/prepared.f32","/stems",options,progress);
+                  if(!result.ok){report_error(result.error.empty()?"Engine cancelled":result.error.c_str());return 3;}
+                  return 0;
+              } catch(const std::exception& e){report_error(e.what());return 4;}
+          }
+          ''')
+          print('Ported original engine: CPU only, serial scheduling, in-memory filesystem')
+          
+          EVA_END_port_py
+          cat > worker.js <<'EVA_END_worker_js'
+          function bytes(s){
+            const b=atob(s), a=new Uint8Array(b.length);
+            for(let i=0;i<b.length;i++)a[i]=b.charCodeAt(i);
+            return a;
+          }
+          function load(source){
+            const url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+            try{importScripts(url);}finally{URL.revokeObjectURL(url);}
+          }
+          const names=['drums','bass','other','vocals','guitar','piano'];
+          function wavSamples(w){
+            const d=new DataView(w.buffer,w.byteOffset,w.byteLength);
+            if(w.length<44 || d.getUint32(0,false)!==0x52494646 || d.getUint32(8,false)!==0x57415645 || d.getUint32(12,false)!==0x666d7420 || d.getUint16(20,true)!==1 || d.getUint16(22,true)!==2 || d.getUint32(24,true)!==44100 || d.getUint16(34,true)!==16 || d.getUint32(36,false)!==0x64617461) throw Error('Invalid engine WAV header');
+            const n=d.getUint32(40,true);
+            if(n<=0 || n%4!==0 || n!==w.length-44)throw Error('Invalid WAV data size');
+            return new Int16Array(w.buffer.slice(w.byteOffset+44,w.byteOffset+44+n));
+          }
+          self.onmessage=async({data})=>{
+            try{
+              postMessage({type:'status',text:'Loading FFmpeg decoder'});
+              load(new TextDecoder().decode(bytes(data.ffjs)));
+              const ff=await createFFmpegCore({wasmBinary:bytes(data.ffwasm),mainScriptUrlOrBlob:"ffmpeg-core.js#"+btoa(JSON.stringify({wasmURL:"ffmpeg-core.wasm",workerURL:"ffmpeg-core.worker.js"})),print:()=>{},printErr:()=>{}});
+              ff.FS.writeFile('/input',new Uint8Array(data.audio));
+              const rc=ff.exec('-i','/input','-ss',String(data.start),'-t',String(data.seconds),'-map','0:a:0','-vn','-ac','2','-ar','44100','-c:a','pcm_f32le','-f','f32le','/raw.f32');
+              if(rc!==0)throw Error('FFmpeg could not decode this audio (exit '+rc+')');
+              const raw=ff.FS.readFile('/raw.f32');
+              if(raw.length<44100*8 || raw.length%8!==0)throw Error('Select at least one second of decodable audio');
+              ff.FS.unlink('/input'); ff.FS.unlink('/raw.f32');
+              const input=new Float32Array(raw.buffer.slice(raw.byteOffset,raw.byteOffset+raw.byteLength));
+              postMessage({type:'status',text:'Initializing original Demucs WASM engine'});
+              load(new TextDecoder().decode(bytes(data.engine)));
+              const engine=await createDemucs({print:()=>{},printErr:s=>postMessage({type:'log',text:s})});
+              const fs=engine.FS;
+              fs.mkdir('/stems');
+              fs.writeFile('/model.safetensors',bytes(data.model));
+              fs.writeFile('/raw.f32',raw);
+              const start=performance.now();
+              const result=engine._run_preview();
+              if(result!==0)throw Error('Demucs returned '+result);
+              const out={};
+              for(const name of names)out[name]=wavSamples(fs.readFile('/stems/'+name+'.wav'));
+              const length=out[names[0]].length;
+              if(length!==input.length || !names.every(n=>out[n].length===length))throw Error('Stem duration mismatch');
+              let p=0,e=0;const rms={};
+              for(const name of names){let q=0;for(const v of out[name])q+=(v/32768)**2;rms[name]=Math.sqrt(q/length);}
+              for(let i=0;i<length;i++){
+                const x=input[i];
+                if(!Number.isFinite(x))throw Error('Invalid input PCM');
+                let sum=0;for(const name of names)sum+=out[name][i]/32768;
+                p+=x*x;e+=(x-sum)**2;
+              }
+              if(p<1e-9||Object.values(rms).every(v=>v<1e-8))throw Error('Silent separation output');
+              const metrics={frames:length/2,stems:6,channels:2,sampleRate:44100,rms,snr:10*Math.log10(p/Math.max(e,1e-12)),seconds:(performance.now()-start)/1000};
+              const stems=Object.fromEntries(names.map(n=>[n,out[n].buffer]));
+              postMessage({type:'ready',stems,original:input.buffer,metrics},[input.buffer,...Object.values(stems)]);
+            }catch(e){postMessage({type:'error',message:String(e?.message||e)});}
+          };
+          
+          EVA_END_worker_js
+          cat > page.html <<'EVA_END_page_html'
+          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>EVA | Demucs Browser Preview</title><style>
+          *{box-sizing:border-box}body{margin:0;background:#101319;color:#e9eef6;font:15px system-ui,sans-serif}main{max-width:660px;margin:auto;padding:28px 18px}h1{font-size:28px;margin:10px 0}small,.muted{color:#9eafc2}section{background:#19212c;border:1px solid #334052;border-radius:16px;margin:20px 0;padding:20px}button{border:0;background:#324968;color:white;border-radius:10px;padding:12px;margin:4px;cursor:pointer}button:disabled{opacity:.4;cursor:default}input{accent-color:#83caff}input[type=file]{display:block;max-width:100%;margin:14px 0}input[type=number]{width:85px;background:#111722;color:white;border:1px solid #45566c;border-radius:7px;padding:8px}progress{width:100%;height:12px}.stem{display:grid;grid-template-columns:72px 1fr 45px;gap:12px;align-items:center;margin:18px 0}.stem input{width:100%}#status{overflow-wrap:anywhere}pre{font-size:12px;white-space:pre-wrap}.error{color:#ffa9a9}
+          </style></head><body><main><small>ORIGINAL HTDEMUCS 6S · OFFLINE · WASM CPU</small><h1>BitChord EVA audio lab</h1><p class="muted">Select a local song. Processing stays in this browser. No upload to a server.</p><section><label for="song">Choose song</label><input id="song" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.alac,.ogg,.opus,.wma,.ape,.wv,.aiff"><label>Start (sec) <input id="offset" type="number" min="0" step="1" value="0"></label> <label>Clip (sec) <input id="duration" type="number" min="2" max="20" value="12"></label><div><button id="separate">Separate audio</button><button id="cancel" disabled>Cancel</button></div><progress id="progress" value="0" max="1"></progress><p id="status" role="status">Choose an audio file to begin.</p><small>CPU-only preview; first processing may be slow. Maximum 20 seconds per clip.</small></section><section><div><button id="play" disabled>Play</button><button id="stop" disabled>Stop</button><button id="original" disabled>Original</button><button id="mix" disabled>Stem mix</button><button id="mute" disabled>Mute vocals</button></div><div id="sliders"></div><pre id="metrics"></pre></section></main>
+          <!-- ASSETS -->
+          <script>
+          const $=id=>document.getElementById(id), names=['vocals','drums','bass','guitar','piano','other'];
+          const levels=Object.fromEntries(names.map(n=>[n,1]));let worker,ctx,tracks=null,nodes=[],gains={},mode='original',master;
+          function status(s,error=false){$('status').textContent=s;$('status').className=error?'error':'';}
+          function buttons(ready){for(const k of ['play','stop','original','mix','mute'])$(k).disabled=!ready;}
+          function update(){if(!ctx)return;for(const [n,g] of Object.entries(gains))g.gain.setTargetAtTime(n==='original'?Number(mode==='original'):mode==='mix'?levels[n]:0,ctx.currentTime,.01);}
+          function stop(){for(const n of nodes){try{n.stop()}catch{}n.disconnect();}nodes=[];for(const g of Object.values(gains))g.disconnect();gains={};}
+          function cleanup(){if(worker){worker.terminate();worker=null;}$('cancel').disabled=true;$('separate').disabled=false;}
+          for(const n of names){const row=document.createElement('div');row.className='stem';const label=document.createElement('label');label.textContent=n;const range=document.createElement('input');range.type='range';range.min=0;range.max=100;range.value=100;range.id='level-'+n;range.setAttribute('aria-label',n);const val=document.createElement('span');val.id='value-'+n;val.textContent='100%';range.oninput=()=>{levels[n]=range.value/100;val.textContent=range.value+'%';mode='mix';update();};row.append(label,range,val);$('sliders').append(row);}
+          $('cancel').onclick=()=>{cleanup();status('Cancelled');};
+          $('separate').onclick=async()=>{
+            cleanup();stop();buttons(false);tracks=null;window.previewResult=null;$('metrics').textContent='';$('progress').value=0;
+            const file=$('song').files[0];if(!file){status('Choose a song first',true);return;}
+            if(file.size>150*1024*1024){status('File too large (150 MB maximum)',true);return;}
+            const start=Number($('offset').value), seconds=Number($('duration').value);
+            if(!Number.isFinite(start)||start<0||!Number.isFinite(seconds)||seconds<2||seconds>20){status('Use a positive start and 2–20 second clip',true);return;}
+            $('separate').disabled=true;$('cancel').disabled=false;status('Reading local song…');
+            try{
+              const audio=await file.arrayBuffer();
+              if($('cancel').disabled)return;
+              const url=URL.createObjectURL(new Blob([$('worker-source').textContent],{type:'text/javascript'}));
+              worker=new Worker(url);URL.revokeObjectURL(url);
+              worker.onerror=e=>{status(e.message||'Browser worker failed',true);cleanup();};
+              worker.onmessage=({data:d})=>{
+                if(d.type==='status')status(d.text);
+                if(d.type==='progress'){$('progress').value=Math.max(0,Math.min(1,d.fraction));status(Math.round(d.fraction*100)+'% · '+d.stage);}
+                if(d.type==='engineError'||d.type==='error'){status(d.message,true);cleanup();}
+                if(d.type==='ready'){
+                  tracks={original:new Float32Array(d.original)};for(const n of names)tracks[n]=new Int16Array(d.stems[n]);
+                  window.previewResult=d.metrics;$('progress').value=1;$('metrics').textContent=JSON.stringify(d.metrics,null,2);buttons(true);mode='original';status('Ready · six real stems. Press Play and Mute vocals.');cleanup();
+                }
+              };
+              worker.postMessage({audio,start,seconds,ffjs:$('ff-js').textContent,ffwasm:$('ff-wasm').textContent,engine:$('engine-js').textContent,model:$('model').textContent},[audio]);
+            }catch(e){status(String(e),true);cleanup();}
+          };
+          $('play').onclick=async()=>{
+            if(!tracks)return;try{stop();ctx=ctx||new AudioContext();await ctx.resume();if(!master){master=ctx.createGain();master.gain.value=.7;master.connect(ctx.destination);}const start=ctx.currentTime+.2;
+            for(const [name,data] of Object.entries(tracks)){
+              const buffer=ctx.createBuffer(2,data.length/2,44100),l=buffer.getChannelData(0),r=buffer.getChannelData(1),scale=name==='original'?1:1/32768;
+              for(let i=0;i<l.length;i++){l[i]=data[i*2]*scale;r[i]=data[i*2+1]*scale;}
+              const node=ctx.createBufferSource(),g=ctx.createGain();node.buffer=buffer;node.connect(g);g.connect(master);g.gain.value=name==='original'?Number(mode==='original'):mode==='mix'?levels[name]:0;node.start(start);nodes.push(node);gains[name]=g;
+            } status('Playing '+mode);}catch(e){status(String(e),true);}
+          };
+          $('stop').onclick=()=>{stop();status('Stopped');};$('original').onclick=()=>{mode='original';update();};$('mix').onclick=()=>{mode='mix';update();};$('mute').onclick=()=>{mode='mix';levels.vocals=levels.vocals===0?1:0;$('level-vocals').value=levels.vocals*100;$('value-vocals').textContent=levels.vocals*100+'%';update();};
+          </script></body></html>
+          
+          EVA_END_page_html
+          cat > assemble.py <<'EVA_END_assemble_py'
+          from pathlib import Path
+          import base64,sys
+          work=Path(sys.argv[1]); model=Path(sys.argv[2]); core=Path(sys.argv[3]); out=Path(sys.argv[4])
+          def embed(name,text):
+              # Raw text script elements: protect against literal script end tags.
+              if '</script' in text.lower():
+                  # Embed JS source as base64 instead of altering its content.
+                  raise ValueError('Unexpected closing script tag in '+name)
+              return f'<script type="text/plain" id="{name}">{text}</script>'
+          def b64(p):return base64.b64encode(p.read_bytes()).decode('ascii')
+          assets='\n'.join([embed('worker-source',(work/'worker.js').read_text()),embed('ff-js',b64(core/'ffmpeg-core.js')),embed('ff-wasm',b64(core/'ffmpeg-core.wasm')),embed('engine-js',b64(work/'demucs.js')),embed('model',b64(model))])
+          out.write_text((work/'page.html').read_text().replace('<!-- ASSETS -->',assets),encoding='utf-8')
+          print('Self-contained browser file:',out.stat().st_size,'bytes')
+          
+          EVA_END_assemble_py
+          cat > test.cjs <<'EVA_END_test_cjs'
+          const {chromium}=require('playwright');const {pathToFileURL}=require('url');const fs=require('fs');
+          (async()=>{
+           const browser=await chromium.launch({headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--autoplay-policy=no-user-gesture-required']});
+           try{
+           const page=await browser.newPage();
+           await page.context().route(/^https?:\/\//,route=>route.abort());
+           page.on('pageerror',e=>console.error('BROWSER ERROR:',e.message));
+           await page.goto(pathToFileURL(process.argv[2]).href,{timeout:120000});
+           await page.locator('#song').setInputFiles(process.argv[3]);
+           await page.locator('#duration').fill('3');
+           await page.locator('#separate').click();
+           for(let i=0;i<180;i++){
+             const status=await page.locator('#status').textContent();
+             console.log(status);
+             if(await page.evaluate(()=>!!window.previewResult))break;
+             if(await page.locator('#status').getAttribute('class')==='error')throw Error(status);
+             await new Promise(r=>setTimeout(r,5000));
+           }
+           const metrics=await page.evaluate(()=>window.previewResult);
+           if(!metrics||metrics.stems!==6||metrics.channels!==2||metrics.sampleRate!==44100||metrics.frames!==132300||!Number.isFinite(metrics.snr)||metrics.snr<8||!Object.values(metrics.rms).some(v=>v>0.001))throw Error('Real audio verification failed: '+JSON.stringify(metrics));
+           await page.locator('#play').click();
+           await page.waitForFunction(()=>document.getElementById('status').textContent.startsWith('Playing'));
+           await page.locator('#mute').click();
+           if(await page.locator('#level-vocals').inputValue()!=='0')throw Error('Vocal control failed');
+           await page.locator('#stop').click();
+           fs.writeFileSync(process.argv[4],JSON.stringify(metrics,null,2));
+           console.log('BROWSER REAL ENGINE PASS',metrics);
+           }finally{await browser.close();}
+          })().catch(e=>{console.error(e);process.exit(1)});
+          
+          EVA_END_test_cjs
+          python3 port.py "$RUNNER_TEMP/demucs"
+          node --check worker.js
+          node --check test.cjs
+
+      - name: Compile original inference code to WebAssembly
+        shell: bash
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          cd "$RUNNER_TEMP/demucs"
+          em++ -std=c++17 -O3 -msimd128 -fexceptions \
+            -fno-unsafe-math-optimizations -freciprocal-math -fno-signed-zeros \
+            -DNDEBUG -DEIGEN_NO_DEBUG \
+            -I src -I src/demucs -I src/compute -I third_party/eigen \
+            src/demucs/*.cpp src/compute/*.cpp src/engine.cpp src/safetensors.cpp src/sdprof.cpp browser_entry.cpp \
+            --no-entry -sMODULARIZE=1 -sEXPORT_NAME=createDemucs -sENVIRONMENT=worker \
+            -sSINGLE_FILE=1 -sFORCE_FILESYSTEM=1 -sALLOW_MEMORY_GROWTH=1 \
+            -sINITIAL_MEMORY=268435456 -sMAXIMUM_MEMORY=2147483648 -sSTACK_SIZE=8388608 \
+            -sDISABLE_EXCEPTION_CATCHING=0 \
+            '-sEXPORTED_FUNCTIONS=["_run_preview"]' '-sEXPORTED_RUNTIME_METHODS=["FS"]' \
+            -o "$RUNNER_TEMP/wasm-lab/demucs.js"
+          test -s "$RUNNER_TEMP/wasm-lab/demucs.js"
+
+      - name: Download the identical model and browser audio decoder
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/wasm-lab"
+          curl -fL --retry 3 \
+            'https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors' \
+            -o model.safetensors
+          echo 'd2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411  model.safetensors' | sha256sum -c -
+          npm init -y
+          npm install --save-exact --ignore-scripts @ffmpeg/core@0.12.10 playwright@1.51.1
+          npx playwright install --with-deps chromium
+          python3 assemble.py . model.safetensors node_modules/@ffmpeg/core/dist/umd "$GITHUB_WORKSPACE/output/BitChord-EVA-Browser-Preview.html"
+          cp "$RUNNER_TEMP/demucs/LICENSE" "$GITHUB_WORKSPACE/output/Demucs-LICENSE.txt"
+          if [ -f node_modules/@ffmpeg/core/LICENSE ]; then cp node_modules/@ffmpeg/core/LICENSE "$GITHUB_WORKSPACE/output/FFmpeg-core-LICENSE.txt"; fi
+
+      - name: Generate local MP3 test fixture
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/wasm-lab"
+          espeak-ng -s 130 -w voice.wav "Testing original Demucs voice and music separation."
+          ffmpeg -hide_banner -loglevel error -y -i voice.wav -f lavfi -i 'sine=frequency=82.4:sample_rate=44100:duration=5' -filter_complex '[0:a]apad,volume=0.6[v];[1:a]volume=0.35[b];[v][b]amix=inputs=2:duration=longest' -t 5 -ar 44100 -ac 2 -c:a libmp3lame -b:a 192k test.mp3
+
+      - name: Run real separation in an offline Chromium browser
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/wasm-lab"
+          node test.cjs "$GITHUB_WORKSPACE/output/BitChord-EVA-Browser-Preview.html" "$PWD/test.mp3" "$GITHUB_WORKSPACE/output/browser-verification.json"
+          cat "$GITHUB_WORKSPACE/output/browser-verification.json"
+
+      - name: Write scope and source notices
+        shell: bash
+        run: |
+          cat > "$GITHUB_WORKSPACE/output/README.txt" <<'EOF'
+          Open BitChord-EVA-Browser-Preview.html in a current Chrome or Edge browser.
+          Choose a local song, select a 2-20 second clip, and click Separate audio.
+          No WSL, Python, server, or song upload is required by the generated HTML.
+          The browser build uses CPU-only WebAssembly SIMD; it is not the Android Vulkan build.
+          The model and native inference mathematics come from the pinned Demucs source.
+          Platform adapters replace native GPU and thread scheduling with serial execution.
+          The CI test verifies an actual MP3 separation and six WAV outputs in Chromium.
+          It does not establish mobile compatibility or perceptual quality on all songs.
+          Other supported formats depend on the packaged FFmpeg decoder; not every codec is guaranteed.
+          Engine: https://github.com/jPaauwe/demucs-android/tree/f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2
+          Model: https://huggingface.co/adefossez/HTDemucs-6s
+          Decoder: https://github.com/ffmpegwasm/ffmpeg.wasm (core 0.12.10)
+          For personal testing. Review upstream licensing before redistribution.
+          EOF
+
+      - name: Upload verified browser preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-EVA-Browser-Preview
+          path: output/
+          if-no-files-found: error
+          compression-level: 6
+
+
+
