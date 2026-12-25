@@ -14,19 +14,15 @@ jobs:
   integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: android-actions/setup-android@v4
         with:
           packages: ''
-
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Integrate Demucs playback and UI
@@ -35,60 +31,29 @@ jobs:
           python3 <<'PY'
           from pathlib import Path
           import re
-
           APP = Path("app/src/main/java/com/music/bitchord")
           UI = Path("sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player")
-
           def clean(value):
-              return "\n".join(
-                  line.rstrip()
-                  for line in value.split("\n")
-              )
-
+              return "\n".join(line.rstrip() for line in value.split("\n"))
           def replace(path, old, new):
               text = path.read_text(encoding="utf-8")
               pattern = re.escape(old)
-
               if old not in text and "\n" in old:
-                  pattern = r"\s+".join(
-                      re.escape(part)
-                      for part in re.split(r"\s+", old)
-                  )
-
+                  pattern = r"\s+".join(re.escape(part) for part in re.split(r"\s+", old))
               matches = list(re.finditer(pattern, text))
-
               if len(matches) != 1:
-                  raise RuntimeError(
-                      f"{path}: expected one anchor, found {len(matches)}: {old[:100]}"
-                  )
-
+                  raise RuntimeError(f"{path}: expected one anchor, found {len(matches)}: {old[:100]}")
               match = matches[0]
-
-              updated = (
-                  text[:match.start()]
-                  + clean(new)
-                  + text[match.end():]
-              )
-
-              path.write_text(updated, encoding="utf-8")
+              path.write_text(text[:match.start()] + clean(new) + text[match.end():], encoding="utf-8")
               print("UPDATED:", path)
-
           def section(path, start, end, replacement):
               text = path.read_text(encoding="utf-8")
               a = text.index(start)
               b = text.index(end, a + len(start))
-
-              path.write_text(
-                  text[:a] + clean(replacement) + text[b:],
-                  encoding="utf-8"
-              )
-
+              path.write_text(text[:a] + clean(replacement) + text[b:], encoding="utf-8")
               print("UPDATED:", path)
 
-          # SIX STEM MIX
-
           mix = UI / "KaraokeMix.kt"
-
           mix.write_text('''package com.music.bitchord.ui.player
 
           enum class KaraokeStem {
@@ -108,224 +73,120 @@ jobs:
                       KaraokeStem.Vocals -> vocals
                       KaraokeStem.Drums -> drums
                       KaraokeStem.Bass -> bass
+                      KaraokeStem.Other -> other
                       KaraokeStem.Guitar -> guitar
                       KaraokeStem.Piano -> piano
-                      KaraokeStem.Other -> other
                   }
-
               fun with(stem: KaraokeStem, level: Float): KaraokeMix =
                   when (stem) {
                       KaraokeStem.Vocals -> copy(vocals = level)
                       KaraokeStem.Drums -> copy(drums = level)
                       KaraokeStem.Bass -> copy(bass = level)
+                      KaraokeStem.Other -> copy(other = level)
                       KaraokeStem.Guitar -> copy(guitar = level)
                       KaraokeStem.Piano -> copy(piano = level)
-                      KaraokeStem.Other -> copy(other = level)
                   }
           }
           ''', encoding="utf-8")
 
-          # PERSIST STEM SETTINGS
-
           settings = APP / "data/settings/AppSettings.kt"
-
-          replace(
-              settings,
-              "vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0.2f)",
-              "vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0f)"
-          )
-
-          replace(
-              settings,
-              "other = prefs.getFloat(KEY_KARAOKE_OTHER, 1f).coerceIn(0f, 1f),",
-              """other = prefs.getFloat(KEY_KARAOKE_OTHER, 1f).coerceIn(0f, 1f),
+          replace(settings, "vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0.2f)", "vocals = prefs.getFloat(KEY_KARAOKE_LEVEL, 0f)")
+          replace(settings, "other = prefs.getFloat(KEY_KARAOKE_OTHER, 1f).coerceIn(0f, 1f),",
+              '''other = prefs.getFloat(KEY_KARAOKE_OTHER, 1f).coerceIn(0f, 1f),
                       guitar = prefs.getFloat("eva_guitar_level", 1f).coerceIn(0f, 1f),
-                      piano = prefs.getFloat("eva_piano_level", 1f).coerceIn(0f, 1f),"""
-          )
-
-          replace(
-              settings,
-              "com.music.bitchord.ui.player.KaraokeStem.Other -> KEY_KARAOKE_OTHER",
-              """com.music.bitchord.ui.player.KaraokeStem.Other -> KEY_KARAOKE_OTHER
+                      piano = prefs.getFloat("eva_piano_level", 1f).coerceIn(0f, 1f),''')
+          replace(settings, "com.music.bitchord.ui.player.KaraokeStem.Other -> KEY_KARAOKE_OTHER",
+              '''com.music.bitchord.ui.player.KaraokeStem.Other -> KEY_KARAOKE_OTHER
                       com.music.bitchord.ui.player.KaraokeStem.Guitar -> "eva_guitar_level"
-                      com.music.bitchord.ui.player.KaraokeStem.Piano -> "eva_piano_level" """
-          )
-
-          # SIX STEM USER INTERFACE
+                      com.music.bitchord.ui.player.KaraokeStem.Piano -> "eva_piano_level"''')
 
           control = UI / "KaraokeControl.kt"
-
-          replace(
-              control,
-              "listOf(KaraokeStem.Vocals)",
-              """listOf(
+          replace(control, "listOf(KaraokeStem.Vocals)", '''listOf(
                               KaraokeStem.Vocals,
                               KaraokeStem.Drums,
                               KaraokeStem.Bass,
                               KaraokeStem.Guitar,
                               KaraokeStem.Piano,
                               KaraokeStem.Other
-                          )"""
-          )
-
-          replace(
-              control,
-              "val label = stringResource(stem.label)",
-              """val label = when (stem) {
+                          )''')
+          replace(control, "val label = stringResource(stem.label)", '''val label = when (stem) {
                   KaraokeStem.Guitar -> "Guitar"
                   KaraokeStem.Piano -> "Piano"
                   else -> stringResource(stem.label)
-              }"""
-          )
-
-          replace(
-              control,
-              "KaraokeStem.Other -> Res.string.karaoke_stem_other",
-              """KaraokeStem.Other -> Res.string.karaoke_stem_other
+              }''')
+          replace(control, "KaraokeStem.Other -> Res.string.karaoke_stem_other", '''KaraokeStem.Other -> Res.string.karaoke_stem_other
                   KaraokeStem.Guitar -> Res.string.karaoke_stem_other
-                  KaraokeStem.Piano -> Res.string.karaoke_stem_other"""
-          )
-
-          replace(
-              control,
-              "KaraokeStem.Other -> Icons.Rounded.Piano",
-              """KaraokeStem.Other -> Icons.Rounded.Piano
+                  KaraokeStem.Piano -> Res.string.karaoke_stem_other''')
+          replace(control, "KaraokeStem.Other -> Icons.Rounded.Piano", '''KaraokeStem.Other -> Icons.Rounded.Piano
                   KaraokeStem.Guitar -> BassIcon
-                  KaraokeStem.Piano -> Icons.Rounded.Piano"""
-          )
-
-          replace(
-              control,
-              """Row(verticalAlignment = Alignment.CenterVertically) {
-                  ThinSlider(""",
-              """Row(verticalAlignment = Alignment.CenterVertically) {
+                  KaraokeStem.Piano -> Icons.Rounded.Piano''')
+          replace(control, '''Row(verticalAlignment = Alignment.CenterVertically) {
+                  ThinSlider(''', '''Row(verticalAlignment = Alignment.CenterVertically) {
                   Text(
                       label,
                       fontSize = 10.sp,
                       color = Color.White,
                       modifier = Modifier.width(54.dp)
                   )
-                  ThinSlider("""
-          )
-
-          replace(
-              control,
-              "if (unsupported) explaining = true else settings.setKaraokeEnabled(!on)",
-              """if (unsupported) {
+                  ThinSlider(''')
+          replace(control, "if (unsupported) explaining = true else settings.setKaraokeEnabled(!on)", '''if (unsupported) {
                           explaining = true
                       } else {
                           if (!on) {
                               settings.setKaraokeLevel(KaraokeStem.Vocals, 0f)
                           }
                           settings.setKaraokeEnabled(!on)
-                      }"""
-          )
-
-          replace(
-              control,
-              "val preparing = on && status == KaraokeStatus.Preparing",
-              "val preparing = status == KaraokeStatus.Preparing"
-          )
-
-          replace(
-              control,
-              "!on -> null",
-              """!on && preparing -> stringResource(Res.string.karaoke_preparing)
-                  !on -> null"""
-          )
-
-          # AUTOMATIC BACKGROUND PREPARATION
+                      }''')
+          replace(control, "val preparing = on && status == KaraokeStatus.Preparing", "val preparing = status == KaraokeStatus.Preparing")
+          replace(control, "!on -> null", '''!on && preparing -> stringResource(Res.string.karaoke_preparing)
+                  !on -> null''')
 
           prep = APP / "playback/demucs/DemucsPreparation.kt"
-
-          replace(
-              prep,
-              "val frames: Long",
-              """val frames: Long,
-                      val mixer: DemucsStemMixer? = null"""
-          )
-
-          replace(
-              prep,
-              "val result = prepare(uri)",
-              """if (states.value[uri] is State.Ready) continue
-
+          replace(prep, "val frames: Long", '''val frames: Long,
+                      val mixer: DemucsStemMixer? = null''')
+          replace(prep, "val result = prepare(uri)", '''if (states.value[uri] is State.Ready) continue
                           val prepared = prepare(uri)
-
                           val result = prepared.copy(
                               mixer = DemucsStemMixer.open(prepared.stems)
-                          )"""
-          )
-
-          replace(
-              prep,
-              """check(
+                          )''')
+          replace(prep, '''check(
                           cacheBytes() < MAX_CACHE
-                      )""",
-              """trimCache(MAX_CACHE - 1L)
-
+                      )''', '''trimCache(MAX_CACHE - 1L)
                       check(
                           cacheBytes() < MAX_CACHE
-                      )"""
-          )
-
-          replace(
-              prep,
-              """check(
+                      )''')
+          replace(prep, '''check(
                               cacheBytes() + bytes <= MAX_CACHE
-                          )""",
-              """trimCache(MAX_CACHE - bytes)
-
+                          )''', '''trimCache(MAX_CACHE - bytes)
                           check(
                               cacheBytes() + bytes <= MAX_CACHE
-                          )"""
-          )
-
-          replace(
-              prep,
-              "private fun cacheBytes(): Long {",
-              """private fun trimCache(target: Long) {
-
+                          )''')
+          replace(prep, "private fun cacheBytes(): Long {", '''private fun trimCache(target: Long) {
                   val pinned = states.value.values
                       .filterIsInstance<State.Ready>()
                       .map { it.directory }
                       .toSet()
-
                   val candidates = root.listFiles()
                       .orEmpty()
                       .filter { it.isDirectory && it !in pinned }
                       .sortedBy { it.lastModified() }
-
                   for (directory in candidates) {
                       if (cacheBytes() <= target) break
                       directory.deleteRecursively()
                   }
               }
-
-              private fun cacheBytes(): Long {"""
-          )
-
-          # DIRECT DEMUCS PROCESSOR
+              private fun cacheBytes(): Long {''')
 
           processor = APP / "playback/KaraokeProcessor.kt"
-
-          replace(
-              processor,
-              "class KaraokeProcessor {",
-              """class KaraokeProcessor {
-
+          replace(processor, "class KaraokeProcessor {", '''class KaraokeProcessor {
               @Volatile
               var demucsMode = false
-
               @Volatile
               var demucsLevels = FloatArray(6) { 1f }
-
               @Volatile
               private var demucsMixer:
                   com.music.bitchord.playback.demucs.DemucsStemMixer? = null
-
               private val unityLevels = FloatArray(6) { 1f }
-
               fun setDemucsMixer(
                   mixer: com.music.bitchord.playback.demucs.DemucsStemMixer?
               ) {
@@ -334,20 +195,12 @@ jobs:
                       pastBoundary = false
                   }
               }
-          """
-          )
-
-          replace(
-              processor,
-              "val frames = block.frameCount",
-              """val frames = block.frameCount
-
+          ''')
+          replace(processor, "val frames = block.frameCount", '''val frames = block.frameCount
                   if (demucsMode) {
-
                       cut = null
                       fastCut = null
                       running = false
-
                       if (
                           channels != 2 ||
                           sampleRate <= 0 ||
@@ -355,9 +208,7 @@ jobs:
                           blockTrackUs == C.TIME_UNSET ||
                           pastBoundary
                       ) return
-
                       val mixer = demucsMixer ?: return
-
                       running = mixer.mix(
                           samples = block.samples,
                           frameCount = frames,
@@ -365,103 +216,51 @@ jobs:
                           trackUs = blockTrackUs,
                           levels = if (enabled) demucsLevels else unityLevels
                       )
-
                       return
-                  }"""
-          )
-
-          replace(
-              processor,
-              "fun flush() {",
-              """fun flush() {
-                  demucsMixer?.reset()"""
-          )
-
-          replace(
-              processor,
-              "fun reset() {",
-              """fun reset() {
-                  demucsMixer?.reset()"""
-          )
-
-          # PLAYBACK SERVICE
+                  }''')
+          replace(processor, "fun flush() {", """fun flush() {
+                  demucsMixer?.reset()""")
+          replace(processor, "fun reset() {", """fun reset() {
+                  demucsMixer?.reset()""")
 
           service = APP / "playback/PlaybackService.kt"
-
-          replace(
-              service,
-              "private val karaokeMasks by lazy { KaraokeMasks(this) }",
-              """private val karaokeMasks by lazy { KaraokeMasks(this) }
-
+          replace(service, "private val karaokeMasks by lazy { KaraokeMasks(this) }", '''private val karaokeMasks by lazy { KaraokeMasks(this) }
               private val demucsPreparation by lazy {
                   com.music.bitchord.playback.demucs.DemucsPreparation(this)
-              }"""
-          )
-
-          section(
-              service,
-              "    private fun syncKaraoke() {",
-              "    /**\n     * The song Karaoke was switched on for.",
-              """    private fun syncKaraoke() {
-
+              }''')
+          section(service, "    private fun syncKaraoke() {", "    /**\n     * The song Karaoke was switched on for.", '''    private fun syncKaraoke() {
                   val exoPlayer = player ?: return
-
                   val feature = AppSettings.karaokeFeature.value
                   val on = feature && AppSettings.karaokeEnabled.value
-
                   val active = activeKaraoke()
                   val spare = if (active === karaokeA) karaokeB else karaokeA
-
                   spare.enabled = false
                   spare.demucsMode = true
                   spare.setDemucsMixer(null)
-
                   active.demucsMode = true
                   active.fastMode = false
-
                   val item = exoPlayer.currentMediaItem
                   val currentUri = item?.localConfiguration?.uri
-
                   val nextIndex = exoPlayer.nextMediaItemIndex
-
                   val nextUri =
                       if (nextIndex in 0 until exoPlayer.mediaItemCount) {
                           exoPlayer.getMediaItemAt(nextIndex)
                               .localConfiguration?.uri
                       } else null
-
-                  demucsPreparation.follow(
-                      feature,
-                      currentUri,
-                      nextUri
-                  )
-
+                  demucsPreparation.follow(feature, currentUri, nextUri)
                   if (!feature) {
                       active.enabled = false
                       active.setDemucsMixer(null)
                       karaokeSongId = null
                       return
                   }
-
-                  val ready = currentUri?.let {
-                      demucsPreparation.ready(it)
-                  }
-
+                  val ready = currentUri?.let { demucsPreparation.ready(it) }
                   active.setDemucsMixer(ready?.mixer)
-
                   val mix = AppSettings.karaokeMix.value
-
                   active.demucsLevels = floatArrayOf(
-                      mix.drums,
-                      mix.bass,
-                      mix.other,
-                      mix.vocals,
-                      mix.guitar,
-                      mix.piano
+                      mix.drums, mix.bass, mix.other, mix.vocals, mix.guitar, mix.piano
                   )
-
                   active.enabled = on
-
                   if (on && karaokeSongId == null) {
                       karaokeSongId = item?.mediaId
                   } else if (!on) {
@@ -469,30 +268,18 @@ jobs:
                   }
               }
 
-          """
-          )
-
-          section(
-              service,
-              "    private fun publishKaraoke() {",
-              "    /** Automix's DSP analyzer",
-              """    private fun publishKaraoke() {
-
+          ''')
+          section(service, "    private fun publishKaraoke() {", "    /** Automix's DSP analyzer", '''    private fun publishKaraoke() {
                   val exoPlayer = player ?: return
-
                   if (!AppSettings.karaokeFeature.value) {
                       AppSettings.karaokeStatus.value = KaraokeStatus.Off
                       return
                   }
-
                   val on = AppSettings.karaokeEnabled.value
                   val uri = exoPlayer.currentMediaItem?.localConfiguration?.uri
                   val state = uri?.let { demucsPreparation.states.value[it] }
-
                   if (!on) {
-
                       karaokeSilentTicks = 0
-
                       AppSettings.karaokeStatus.value =
                           if (
                               uri != null &&
@@ -501,50 +288,25 @@ jobs:
                                state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Preparing)
                           ) KaraokeStatus.Preparing
                           else KaraokeStatus.Off
-
                       return
                   }
-
-                  val ready =
-                      state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Ready
-
+                  val ready = state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Ready
                   karaokeSilentTicks =
-                      if (
-                          ready &&
-                          exoPlayer.isPlaying &&
-                          !activeKaraoke().running
-                      ) karaokeSilentTicks + 1 else 0
-
+                      if (ready && exoPlayer.isPlaying && !activeKaraoke().running)
+                          karaokeSilentTicks + 1 else 0
                   AppSettings.karaokeStatus.value = when {
-
                       uri == null -> KaraokeStatus.Failed
-
-                      uri.scheme != "file" &&
-                          uri.scheme != "content" -> KaraokeStatus.Failed
-
-                      state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Failed ->
-                          KaraokeStatus.Failed
-
+                      uri.scheme != "file" && uri.scheme != "content" -> KaraokeStatus.Failed
+                      state is com.music.bitchord.playback.demucs.DemucsPreparation.State.Failed -> KaraokeStatus.Failed
                       !ready -> KaraokeStatus.Preparing
-
-                      karaokeSilentTicks > 2 ->
-                          KaraokeStatus.NotOnThisOutput
-
-                      activeKaraoke().running ->
-                          KaraokeStatus.Singing
-
+                      karaokeSilentTicks > 2 -> KaraokeStatus.NotOnThisOutput
+                      activeKaraoke().running -> KaraokeStatus.Singing
                       else -> KaraokeStatus.Preparing
                   }
               }
 
-          """
-          )
-
-          section(
-              service,
-              "        // Karaoke on and off,",
-              "        // Signing in or out adds or removes Like",
-              """        scope.launch {
+          ''')
+          section(service, "        // Karaoke on and off,", "        // Signing in or out adds or removes Like", '''        scope.launch {
                       combine(
                           AppSettings.karaokeEnabled,
                           AppSettings.karaokeMix
@@ -552,7 +314,6 @@ jobs:
                           syncKaraoke()
                       }
                   }
-
                   scope.launch {
                       while (isActive) {
                           syncKaraoke()
@@ -561,57 +322,209 @@ jobs:
                       }
                   }
 
-          """
-          )
-
-          replace(
-              service,
-              "override fun onDestroy() {",
-              """override fun onDestroy() {
-                  demucsPreparation.close()"""
-          )
-
-          # MIXER OUTPUT LIMITER
-
+          ''')
+          replace(service, "override fun onDestroy() {", '''override fun onDestroy() {
+                  demucsPreparation.close()''')
           chain = APP / "playback/audio/DspChain.kt"
-
-          replace(
-              chain,
-              """echoEngaged = transition.isEchoing,
-                  )""",
-              """echoEngaged = transition.isEchoing,
+          replace(chain, '''echoEngaged = transition.isEchoing,
+                  )''', '''echoEngaged = transition.isEchoing,
                   ) || (
                       karaoke.demucsMode &&
                       karaoke.enabled &&
                       karaoke.running
-                  )"""
-          )
-
+                  )''')
           print("EVA PLAYBACK INTEGRATION GENERATED")
           PY
-
           git diff --check
-
           mkdir -p output
           git diff > output/EVA-Integration.patch
 
       - name: Install native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake
+          sudo apt-get install -y ninja-build cmake g++
           sdkmanager "ndk;27.2.12479018"
 
       - name: Fetch pinned Demucs engine
         run: |
-          git clone \
-            https://github.com/jPaauwe/demucs-android.git \
-            "$RUNNER_TEMP/demucs"
+          git clone https://github.com/jPaauwe/demucs-android.git "$RUNNER_TEMP/demucs"
+          git -C "$RUNNER_TEMP/demucs" checkout f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2
+          git -C "$RUNNER_TEMP/demucs" submodule update --init --recursive
 
-          git -C "$RUNNER_TEMP/demucs" checkout \
-            f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2
+      - name: Apply and test V4 adaptive native dispatch
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/eva-dispatch.py" <<'EVA_DISPATCH_PY'
+          #!/usr/bin/env python3
+          """Patch pinned StemDeck CPU/Vulkan GEMM routing without changing model weights.
+          Usage: python3 .github/scripts/eva-demucs-adaptive-dispatch.py /path/to/demucs
+          """
+          from pathlib import Path
+          import argparse
+          import subprocess
+          import tempfile
 
-          git -C "$RUNNER_TEMP/demucs" \
-            submodule update --init --recursive
+          PIN = 'f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2'
+          MARK = '// EVA measured GEMM dispatch v1'
+          OLD = '''    if (K > 0 && double(M) * N * K >= g_gpuMinMacs.load() &&
+                  gpu_gemm(ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, flags))
+                  return;
+              gemm_cpu(ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);'''
+          INCLUDES = '''#include <chrono>
+          #include <map>
+          #include <mutex>
+          #include <tuple>
+          '''
+          POLICY = r'''
+          // EVA measured GEMM dispatch v1
+          namespace {
+          using EvaClock = std::chrono::steady_clock;
+          using EvaShape = std::tuple<bool,bool,int,int,int,int,int,int,int,bool,int>;
+          struct EvaTiming {
+              double cpu = 0.0, gpu = 0.0;
+              unsigned nc = 0, ng = 0, failures = 0;
+          };
+          std::mutex evaTimingMutex;
+          std::map<EvaShape,EvaTiming> evaTimings;
+          constexpr size_t EVA_MAX_SHAPES = 512;
+          struct EvaDecision { bool gpu; bool track; };
+
+          EvaDecision evaChoose(const EvaShape& key) {
+              std::lock_guard<std::mutex> lock(evaTimingMutex);
+              auto it = evaTimings.find(key);
+              if (it == evaTimings.end()) {
+                  if (evaTimings.size() >= EVA_MAX_SHAPES) return {true,false};
+                  it = evaTimings.emplace(key,EvaTiming{}).first;
+              }
+              const auto& t = it->second;
+              // Each calibration observation is useful inference work, never a
+              // duplicate calculation. Prefer CPU for the first occurrence.
+              if (t.nc == 0) return {false,true};
+              if (t.ng == 0 && t.failures < 2) return {true,true};
+              if (t.ng == 0) return {false,false};
+              // A clear winner needs no more sampling. Close results are checked
+              // twice per backend; minimum observed time rejects scheduling stalls.
+              if (t.cpu > 1.5*t.gpu) return {true,false};
+              if (t.gpu > 1.5*t.cpu) return {false,false};
+              if (t.nc < 2) return {false,true};
+              if (t.ng < 2 && t.failures < 2) return {true,true};
+              // Require a meaningful advantage before paying Vulkan transfer cost.
+              return {t.gpu < 0.90*t.cpu,false};
+          }
+          void evaObserve(const EvaShape& key, bool gpu, bool success, double ms) {
+              std::lock_guard<std::mutex> lock(evaTimingMutex);
+              const auto it = evaTimings.find(key);
+              if (it == evaTimings.end()) return;
+              auto& t = it->second;
+              if (!success) { if (gpu && t.failures < 2) ++t.failures; return; }
+              auto& best = gpu ? t.gpu : t.cpu;
+              auto& count = gpu ? t.ng : t.nc;
+              if (count == 0 || ms < best) best = ms;
+              if (count < 2) ++count;
+          }
+          double evaElapsed(EvaClock::time_point start) {
+              return std::max(1e-6,std::chrono::duration<double,std::milli>(EvaClock::now()-start).count());
+          }
+          } // anonymous namespace
+          '''
+          NEW = r'''    // Keep the original CPU path for small or CPU-only workloads.
+              if (K <= 0 || double(M) * N * K < g_gpuMinMacs.load() || !sdgpu::enabled()) {
+                  gemm_cpu(ta,tb,M,N,K,alpha,A,lda,B,ldb,beta,C,ldc);
+                  return;
+              }
+              // Include strides, transposition, weight flags, accumulation mode and
+              // CPU thread count: these affect actual backend performance.
+              const EvaShape key{ta,tb,M,N,K,lda,ldb,ldc,flags,beta!=0.0f,sdpool::threads()};
+              const auto decision = evaChoose(key);
+              if (decision.gpu) {
+                  const auto started = EvaClock::now();
+                  const bool ok = gpu_gemm(ta,tb,M,N,K,alpha,A,lda,B,ldb,beta,C,ldc,flags);
+                  if (decision.track) evaObserve(key,true,ok,evaElapsed(started));
+                  if (ok) return;
+                  // Upstream GPU contract: failed batch writes no output to C.
+                  // Execute CPU exactly once if Vulkan was unavailable or busy.
+              }
+              const auto started = EvaClock::now();
+              gemm_cpu(ta,tb,M,N,K,alpha,A,lda,B,ldb,beta,C,ldc);
+              if (decision.track) evaObserve(key,false,true,evaElapsed(started));'''
+
+
+          def self_test():
+              # Compiles the exact inserted policy and routing body with controlled
+              # CPU/GPU kernels. Tests routing and one-write semantics, not real model
+              # quality or Android speed. Native integration compilation follows in CI.
+              source = r'''
+          #include <algorithm>
+          #include <atomic>
+          #include <cassert>
+          #include <iostream>
+          #include <thread>
+          ''' + INCLUDES + r'''
+          namespace sdgpu { bool on=true; bool enabled(){return on;} }
+          namespace sdpool { int threads(){return 8;} }
+          namespace sdgemm {
+          std::atomic<double> g_gpuMinMacs{24.0e6};
+          int cp=0,gp=0,fail=0;
+          int cpuDelay=1,gpuDelay=8;
+          void gemm_cpu(bool,bool,int,int,int,float,const float*,int,const float*,int,float beta,float*C,int){
+              ++cp; std::this_thread::sleep_for(std::chrono::milliseconds(cpuDelay)); *C=beta*(*C)+1;
+          }
+          bool gpu_gemm(bool,bool,int,int,int,float,const float*,int,const float*,int,float beta,float*C,int,int){
+              ++gp; if(fail) return false;
+              std::this_thread::sleep_for(std::chrono::milliseconds(gpuDelay)); *C=beta*(*C)+1;return true;
+          }
+          ''' + POLICY + r'''
+          void gemm(bool ta,bool tb,int M,int N,int K,float alpha,const float*A,int lda,const float*B,int ldb,float beta,float*C,int ldc,int flags){
+              if(M<=0 || N<=0)return;
+          ''' + NEW + r'''
+          }
+          void checkShape(int n,int times){float c=0;for(int i=0;i<times;++i){gemm(false,false,512,n,512,1,nullptr,512,nullptr,512,1,&c,512,0);assert(c==i+1);}}
+          }
+          int main(){using namespace sdgemm;
+              checkShape(512,8); assert(cp==7&&gp==1); // CPU wins
+              cp=gp=0; cpuDelay=8;gpuDelay=1;
+              checkShape(513,8);assert(cp==1&&gp==7); // GPU wins
+              cp=gp=0;sdgpu::on=false;checkShape(513,3);assert(cp==3&&gp==0);
+              cp=gp=0;sdgpu::on=true;fail=1;checkShape(514,8);assert(cp==8&&gp==2);
+              cp=gp=0;fail=0;checkShape(1,3);assert(cp==3&&gp==0); // small workloads
+              std::cout<<"PASS: measured CPU/GPU routing, fallback, CPU-only, small-workload bypass, no duplicated output"<<std::endl;
+          }
+          '''
+              with tempfile.TemporaryDirectory() as d:
+                  src=Path(d)/'routing.cpp';exe=Path(d)/'routing'
+                  src.write_text(source)
+                  subprocess.run(['g++','-std=c++17','-O2','-pthread','-Wall','-Wextra',str(src),'-o',str(exe)],check=True)
+                  subprocess.run([str(exe)],check=True)
+
+
+          def apply(root: Path):
+              head = subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
+              if head != PIN:
+                  raise SystemExit(f'Unexpected engine commit: {head}')
+              p=root/'src/compute/gemm.cpp'
+              s=p.read_text(encoding='utf-8')
+              if MARK in s:
+                  raise SystemExit('Patch already applied; use a clean pinned checkout.')
+              anchor='void gemm(bool ta, bool tb, int M, int N, int K, float alpha,'
+              for a in ('#include <atomic>\n',anchor,OLD):
+                  if s.count(a)!=1:
+                      raise SystemExit('Source mismatch: '+a[:100])
+              s=s.replace('#include <atomic>\n','#include <atomic>\n'+INCLUDES,1)
+              s=s.replace(anchor,POLICY+'\n'+anchor,1)
+              s=s.replace(OLD,NEW,1)
+              p.write_text(s,encoding='utf-8')
+              subprocess.run(['git','-C',str(root),'diff','--check'],check=True)
+              print('EVA adaptive routing installed; original model and inference kernels unchanged.')
+
+          if __name__=='__main__':
+              parser=argparse.ArgumentParser()
+              parser.add_argument('root',nargs='?',type=Path)
+              args=parser.parse_args()
+              self_test()
+              if args.root is not None: apply(args.root)
+          EVA_DISPATCH_PY
+          python3 "$RUNNER_TEMP/eva-dispatch.py" "$RUNNER_TEMP/demucs"
+          git -C "$RUNNER_TEMP/demucs" diff > output/EVA-Native-V4.patch
 
       - name: Compile ARM64 native engine
         run: |
@@ -627,38 +540,24 @@ jobs:
             -DSDENGINE_JNI=ON \
             -DSDENGINE_TOOLS=OFF \
             -DSDENGINE_JNI_CLASS=com/music/bitchord/playback/demucs/NativeEngine
-
-          cmake --build "$RUNNER_TEMP/eva-native" \
-            --target sdengine_jni --parallel 2
-
+          cmake --build "$RUNNER_TEMP/eva-native" --target sdengine_jni --parallel 2
           test -s "$RUNNER_TEMP/eva-native/libsdengine_jni.so"
 
       - name: Embed native engine
         run: |
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          mkdir -p app/src/main/assets/demucs
-
-          cp "$RUNNER_TEMP/eva-native/libsdengine_jni.so" \
-            app/src/main/jniLibs/arm64-v8a/
-
-          cp "$RUNNER_TEMP/demucs/LICENSE" \
-            app/src/main/assets/demucs/LICENSE.txt
-
-          git -C "$RUNNER_TEMP/demucs" rev-parse HEAD \
-            > app/src/main/assets/demucs/engine-commit.txt
-
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets/demucs
+          cp "$RUNNER_TEMP/eva-native/libsdengine_jni.so" app/src/main/jniLibs/arm64-v8a/
+          cp "$RUNNER_TEMP/demucs/LICENSE" app/src/main/assets/demucs/LICENSE.txt
+          git -C "$RUNNER_TEMP/demucs" rev-parse HEAD > app/src/main/assets/demucs/engine-commit.txt
           test -f app/src/main/java/com/music/bitchord/playback/demucs/NativeEngine.kt
 
       - name: Bundle pretrained six-stem model
         run: |
           MODEL=app/src/main/assets/demucs/5c90dfd2.safetensors
-
           curl --fail --location --retry 3 \
             "https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors" \
             -o "$MODEL"
-
-          echo "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411  $MODEL" \
-            | sha256sum -c -
+          echo "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411  $MODEL" | sha256sum -c -
 
       - name: Configure app services
         env:
@@ -678,54 +577,31 @@ jobs:
         run: |
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             mkdir -p ~/.android
-            echo "$DEBUG_KEYSTORE_BASE64" \
-              | base64 -d > ~/.android/debug.keystore
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
           fi
 
       - name: Test and build APK
         run: |
           chmod +x gradlew
-
-          ./gradlew \
-            :app:testDevDebugUnitTest \
-            :app:assembleDevDebug
+          ./gradlew :app:testDevDebugUnitTest :app:assembleDevDebug
 
       - name: Verify APK contents
         run: |
-          APK=$(find app/build/outputs/apk/dev/debug \
-            -name '*arm64-v8a*.apk' | head -n 1)
-
+          APK=$(find app/build/outputs/apk/dev/debug -name '*arm64-v8a*.apk' | head -n 1)
           test -n "$APK"
-
           python3 - "$APK" <<'PY'
-          import sys
-          import zipfile
-          import hashlib
-
+          import sys, zipfile, hashlib
           with zipfile.ZipFile(sys.argv[1]) as apk:
-
               names = set(apk.namelist())
-
               engine = "lib/arm64-v8a/libsdengine_jni.so"
               model = "assets/demucs/5c90dfd2.safetensors"
-
               assert engine in names, "Native engine missing"
               assert model in names, "Model missing"
-
-              checksum = hashlib.sha256(
-                  apk.read(model)
-              ).hexdigest()
-
-              assert checksum == (
-                  "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411"
-              ), "Invalid model checksum"
-
+              assert hashlib.sha256(apk.read(model)).hexdigest() == "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411", "Invalid model checksum"
               print("NATIVE ENGINE PACKAGED")
               print("SIX STEM MODEL VERIFIED")
           PY
-
           cp "$APK" output/BitChord-EVA-arm64.apk
-
           echo "EVA INTEGRATION BUILD PASSED"
           ls -lh output/
 
@@ -743,3 +619,6 @@ jobs:
           name: eva-test-reports
           path: app/build/reports/tests/
           if-no-files-found: ignore
+
+
+
