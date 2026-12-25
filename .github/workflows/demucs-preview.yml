@@ -1,0 +1,489 @@
+name: EVA Demucs Audio Preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            cmake ninja-build libvulkan-dev ffmpeg espeak-ng
+
+      - name: Fetch original Demucs engine
+        run: |
+          git clone \
+            https://github.com/jPaauwe/demucs-android.git \
+            "$RUNNER_TEMP/demucs"
+
+          git -C "$RUNNER_TEMP/demucs" checkout \
+            f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2
+
+          git -C "$RUNNER_TEMP/demucs" \
+            submodule update --init --recursive
+
+      - name: Build original native engine
+        run: |
+          cmake \
+            -S "$RUNNER_TEMP/demucs" \
+            -B "$RUNNER_TEMP/preview-build" \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDENGINE_TOOLS=ON \
+            -DSDENGINE_JNI=OFF
+
+          cmake --build "$RUNNER_TEMP/preview-build" \
+            --target sdengine_cli --parallel 2
+
+      - name: Download and verify model
+        run: |
+          mkdir -p preview/stems
+
+          curl -fL --retry 3 \
+            "https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors" \
+            -o "$RUNNER_TEMP/model.safetensors"
+
+          echo "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411  $RUNNER_TEMP/model.safetensors" \
+            | sha256sum -c -
+
+      - name: Prepare actual test audio
+        run: |
+          if [ -f tests/demucs-preview-input.wav ]; then
+
+            ffmpeg -y -i tests/demucs-preview-input.wav \
+              -t 12 -ar 44100 -ac 2 -f f32le \
+              "$RUNNER_TEMP/source.f32"
+
+          else
+
+            espeak-ng -s 130 \
+              -w "$RUNNER_TEMP/voice.wav" \
+              "Testing the original Demucs engine. Music and voice separation. Six independent audio tracks."
+
+            ffmpeg -y -i "$RUNNER_TEMP/voice.wav" \
+              -ar 44100 -ac 1 -f s16le \
+              "$RUNNER_TEMP/voice.pcm"
+
+            python3 <<'PY'
+          import os
+          import math
+          import random
+          from array import array
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          rate = 44100
+          duration = 12
+
+          voice = array("h")
+          voice.frombytes(
+              (root / "voice.pcm").read_bytes()
+          )
+
+          rng = random.Random(7)
+          stereo = array("f")
+
+          for i in range(rate * duration):
+
+              t = i / rate
+              beat = t % 0.5
+
+              kick = (
+                  math.sin(2 * math.pi * 65 * t)
+                  * math.exp(-beat * 25)
+                  * 0.22
+              )
+
+              bass = (
+                  math.sin(2 * math.pi * 82.4 * t)
+                  * 0.12
+              )
+
+              hats = (
+                  rng.uniform(-1, 1)
+                  * math.exp(-(t % 0.25) * 90)
+                  * 0.035
+              )
+
+              piano = (
+                  math.sin(2 * math.pi * 329.6 * t)
+                  * math.exp(-(t % 1) * 4)
+                  * 0.08
+              )
+
+              guitar = (
+                  math.sin(2 * math.pi * 196 * t)
+                  + 0.3 * math.sin(2 * math.pi * 392 * t)
+              ) * math.exp(-beat * 5) * 0.07
+
+              v = (
+                  voice[i] / 32768 * 0.5
+                  if i < len(voice) else 0.0
+              )
+
+              left = v + kick + bass + hats + piano + guitar
+              right = v + kick + bass + hats + piano * 0.6 + guitar * 1.2
+
+              stereo.extend((
+                  max(-1, min(1, left)),
+                  max(-1, min(1, right))
+              ))
+
+          with open(root / "source.f32", "wb") as f:
+              stereo.tofile(f)
+
+          print("Synthetic voice-and-music test created")
+          PY
+          fi
+
+      - name: Run real native separation
+        run: |
+          CLI="$RUNNER_TEMP/preview-build/sdengine_cli"
+
+          "$CLI" prepare \
+            "$RUNNER_TEMP/source.f32" \
+            44100 2 \
+            "$RUNNER_TEMP/prepared.f32"
+
+          "$CLI" analyze "$RUNNER_TEMP/prepared.f32"
+
+          SD_NO_GPU=1 SD_THREADS=4 \
+            "$CLI" separate \
+            "$RUNNER_TEMP/model.safetensors" \
+            "$RUNNER_TEMP/prepared.f32" \
+            preview/stems 1
+
+          ffmpeg -y \
+            -f f32le -ar 44100 -ac 2 \
+            -i "$RUNNER_TEMP/prepared.f32" \
+            -c:a pcm_s16le \
+            preview/original.wav
+
+      - name: Verify actual audio output
+        run: |
+          python3 <<'PY'
+          import wave
+          import math
+          import json
+          from pathlib import Path
+          from array import array
+
+          root = Path("preview")
+
+          sources = [
+              "drums", "bass", "other",
+              "vocals", "guitar", "piano"
+          ]
+
+          def read(path):
+              with wave.open(str(path), "rb") as w:
+                  assert w.getnchannels() == 2
+                  assert w.getframerate() == 44100
+                  assert w.getsampwidth() == 2
+                  samples = array("h")
+                  samples.frombytes(
+                      w.readframes(w.getnframes())
+                  )
+                  return samples
+
+          original = read(root / "original.wav")
+          tracks = []
+
+          for name in sources:
+
+              data = read(
+                  root / "stems" / f"{name}.wav"
+              )
+
+              assert len(data) == len(original), name
+
+              rms = math.sqrt(
+                  sum(x*x for x in data) / len(data)
+              ) / 32768
+
+              print(f"{name}: RMS={rms:.6f}")
+
+              tracks.append(data)
+
+          power = sum(x*x for x in original)
+
+          error = sum(
+              (x - sum(parts)) ** 2
+              for x, parts in zip(original, zip(*tracks))
+          )
+
+          snr = 10 * math.log10(
+              max(power, 1) / max(error, 1)
+          )
+
+          print(f"Reconstruction SNR: {snr:.2f} dB")
+
+          report = {
+              "six_stems": True,
+              "stereo": True,
+              "sample_rate": 44100,
+              "duration": len(original) / 88200,
+              "reconstruction_snr_db": round(snr, 2)
+          }
+
+          (root / "verification.json").write_text(
+              json.dumps(report, indent=2)
+          )
+
+          assert power > 0
+          assert snr > 10, "Stem reconstruction test failed"
+
+          print("REAL ENGINE OUTPUT VERIFIED")
+          PY
+
+      - name: Generate playable browser preview
+        run: |
+          python3 <<'PY'
+          import base64
+          import json
+          from pathlib import Path
+
+          root = Path("preview")
+
+          names = [
+              "drums", "bass", "other",
+              "vocals", "guitar", "piano"
+          ]
+
+          def encode(path):
+              return base64.b64encode(
+                  path.read_bytes()
+              ).decode("ascii")
+
+          audio = {
+              "original": encode(root / "original.wav")
+          }
+
+          for name in names:
+              audio[name] = encode(
+                  root / "stems" / f"{name}.wav"
+              )
+
+          html = r"""<!doctype html>
+          <html>
+          <head>
+          <meta charset="UTF-8">
+          <meta name="viewport"
+                content="width=device-width,initial-scale=1">
+          <title>BitChord EVA Audio Preview</title>
+          <style>
+          *{box-sizing:border-box}
+          body{
+            margin:0;background:#0a0d12;color:#e8edf4;
+            font-family:system-ui;padding:24px
+          }
+          main{max-width:620px;margin:auto}
+          h1{letter-spacing:3px}
+          small{color:#90a4b8}
+          section{
+            padding:20px;margin:20px 0;
+            background:#151c25;border:1px solid #303d4d;
+            border-radius:18px
+          }
+          button{
+            background:#253b53;color:white;border:0;
+            border-radius:10px;padding:13px 17px;
+            margin:4px;cursor:pointer
+          }
+          .stem{
+            display:grid;
+            grid-template-columns:76px 1fr 44px;
+            align-items:center;gap:12px;
+            margin:24px 0
+          }
+          input{width:100%;accent-color:#71bfff}
+          #status{color:#8ed6ff}
+          </style>
+          </head>
+          <body>
+          <main>
+            <small>REAL NATIVE SEPARATION OUTPUT</small>
+            <h1>BITCHORD EVA</h1>
+            <p>HTDemucs six-stem preview</p>
+            <section>
+              <button id="play">Play</button>
+              <button id="stop">Stop</button>
+              <button id="original">Original</button>
+              <button id="mix">Stem mix</button>
+              <button id="mute">Mute vocals</button>
+              <p id="status">Ready to load audio</p>
+            </section>
+            <section id="sliders"></section>
+            <small>
+              Actual separated audio from the pinned
+              Demucs native engine.
+            </small>
+          </main>
+          <script>
+          const encoded = AUDIO_DATA;
+          const names = [
+            "vocals","drums","bass",
+            "guitar","piano","other"
+          ];
+          const levels = Object.fromEntries(
+            names.map(n=>[n,1])
+          );
+          const buffers = {};
+          const gains = {};
+          let ctx;
+          let nodes = [];
+          let master;
+          let mode = "original";
+          let playing = false;
+          const status = document.getElementById("status");
+          const sliders = document.getElementById("sliders");
+
+          function update(){
+            if(!ctx)return;
+            for(const name of ["original",...names]){
+              if(!gains[name])continue;
+              const value = name==="original"
+                ? Number(mode==="original")
+                : mode==="mix" ? levels[name] : 0;
+              gains[name].gain.setTargetAtTime(
+                value,ctx.currentTime,0.01
+              );
+            }
+          }
+
+          for(const name of names){
+            const row=document.createElement("div");
+            row.className="stem";
+            const label=document.createElement("span");
+            label.textContent=name;
+            const input=document.createElement("input");
+            input.type="range";
+            input.min=0;input.max=100;input.value=100;
+            input.id="slider-"+name;
+            const value=document.createElement("span");
+            value.id="value-"+name;
+            value.textContent="100%";
+            input.oninput=()=>{
+              levels[name]=Number(input.value)/100;
+              value.textContent=input.value+"%";
+              mode="mix";
+              update();
+            };
+            row.append(label,input,value);
+            sliders.append(row);
+          }
+
+          function stop(){
+            playing=false;
+            nodes.forEach(n=>{try{n.stop()}catch{}});
+            nodes=[];
+            status.textContent="Stopped";
+          }
+
+          document.getElementById("play").onclick=async()=>{
+            const btn=document.getElementById("play");
+            btn.disabled=true;
+            try{
+              stop();
+              if(!ctx){
+                ctx=new AudioContext();
+                master=ctx.createGain();
+                master.gain.value=0.7;
+                master.connect(ctx.destination);
+              }
+              await ctx.resume();
+              status.textContent="Loading actual stems...";
+              for(const name of ["original",...names]){
+                if(!buffers[name]){
+                  const bytes=Uint8Array.from(
+                    atob(encoded[name]),
+                    c=>c.charCodeAt(0)
+                  );
+                  buffers[name]=await ctx.decodeAudioData(
+                    bytes.buffer
+                  );
+                }
+              }
+              const start=ctx.currentTime+0.15;
+              for(const name of ["original",...names]){
+                const source=ctx.createBufferSource();
+                const gain=ctx.createGain();
+                source.buffer=buffers[name];
+                source.connect(gain);
+                gain.connect(master);
+                gains[name]=gain;
+                gain.gain.value=name==="original"
+                  ? Number(mode==="original")
+                  : mode==="mix" ? levels[name] : 0;
+                source.start(start);
+                nodes.push(source);
+              }
+              playing=true;
+              status.textContent="Playing "+mode;
+              const current=nodes[0];
+              current.onended=()=>{
+                if(nodes[0]===current&&playing){
+                  playing=false;
+                  status.textContent="Finished";
+                }
+              };
+            }catch(e){
+              status.textContent="Audio error: "+e.message;
+            }finally{
+              btn.disabled=false;
+            }
+          };
+
+          document.getElementById("stop").onclick=stop;
+
+          document.getElementById("original").onclick=()=>{
+            mode="original";update();
+            status.textContent="Original audio selected";
+          };
+
+          document.getElementById("mix").onclick=()=>{
+            mode="mix";update();
+            status.textContent="Six-stem mix selected";
+          };
+
+          document.getElementById("mute").onclick=()=>{
+            mode="mix";
+            levels.vocals=levels.vocals===0?1:0;
+            document.getElementById("slider-vocals").value=
+              levels.vocals*100;
+            document.getElementById("value-vocals").textContent=
+              levels.vocals*100+"%";
+            update();
+            status.textContent=levels.vocals===0
+              ?"Vocals muted":"Vocals restored";
+          };
+          </script>
+          </body>
+          </html>"""
+
+          html = html.replace(
+              "AUDIO_DATA",
+              json.dumps(audio)
+          )
+
+          (root / "BitChord-EVA-Preview.html").write_text(
+              html, encoding="utf-8"
+          )
+          PY
+
+      - name: Upload playable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-EVA-Audio-Preview
+          path: preview/
+          if-no-files-found: error
